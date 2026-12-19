@@ -156,10 +156,18 @@ async fn start_rejects_an_off_origin_return_path() -> Result<()> {
     let (tx, _rx) = common::events();
     let client = common::TestClient::new(app, tx);
 
-    client
-        .get("/api/dashboard/auth/external/start?provider=company&returnTo=https%3A%2F%2Fevil.example")
-        .await
-        .assert_status(StatusCode::BAD_REQUEST);
+    for return_to in [
+        "https%3A%2F%2Fevil.example",
+        "%2F%2Fevil.example",
+        "%2F.%2F%2Fevil.example",
+        "%2Fx%2F..%2F%2Fevil.example",
+        "%2F%5Cevil.example",
+    ] {
+        client
+            .get(&format!("/api/dashboard/auth/external/start?provider=company&returnTo={return_to}"))
+            .await
+            .assert_status(StatusCode::BAD_REQUEST);
+    }
     Ok(())
 }
 

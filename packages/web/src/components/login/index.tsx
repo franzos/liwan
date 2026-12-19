@@ -16,7 +16,10 @@ const getReturnTo = () => {
 	if (!requested.startsWith(`${basePath}/`) || !URL.canParse(requested, window.location.origin)) return appPath("/");
 
 	const url = new URL(requested, window.location.origin);
-	return url.origin === window.location.origin && url.pathname.startsWith(`${basePath}/`)
+	// A pathname that collapses to `//host` is a network-path reference once assigned to location.
+	return url.origin === window.location.origin &&
+		url.pathname.startsWith(`${basePath}/`) &&
+		!url.pathname.startsWith("//")
 		? `${url.pathname}${url.search}${url.hash}`
 		: appPath("/");
 };

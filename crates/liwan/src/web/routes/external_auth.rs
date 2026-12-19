@@ -140,15 +140,17 @@ async fn start(
     let return_to = query.return_to;
     let return_to = if return_to == "/" { app.config.path("/") } else { return_to };
     let allowed_path = app.config.path("/");
-    let normalized_path = url::Url::parse(&app.config.base_url)
-        .ok()
-        .and_then(|base| base.join(&return_to).ok())
-        .map(|url| url.path().to_string());
-    if !return_to.starts_with(&allowed_path)
-        || !normalized_path.as_deref().is_some_and(|path| path.starts_with(&allowed_path))
-    {
+    // `//host` and dot segments that collapse to `//host` would redirect off-site after the callback.
+    let normalized = url::Url::parse(&app.config.base_url).ok().and_then(|base| {
+        base.join(&return_to)
+            .ok()
+            .filter(|url| url.origin() == base.origin())
+            .filter(|url| url.path().starts_with(&allowed_path) && !url.path().starts_with("//"))
+    });
+    let Some(normalized) = normalized.filter(|_| return_to.starts_with(&allowed_path)) else {
         http_bail!(StatusCode::BAD_REQUEST, "return path must be within the Liwan base path");
-    }
+    };
+    let return_to = normalized[url::Position::BeforePath..].to_string();
     let start = match app.external_auth.begin(&query.provider, &return_to).await {
         Ok(start) => start,
         Err(ExternalAuthError::UnknownProvider) => {
