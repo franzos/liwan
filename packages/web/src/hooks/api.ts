@@ -28,6 +28,7 @@ export const useMe = () => {
 		username: data?.username,
 		displayName: data?.displayName,
 		hasPassword: data?.hasPassword,
+		externalAccount: data?.externalAccount ?? undefined,
 		refetch,
 		isLoading: isPending,
 		isLoadingError,

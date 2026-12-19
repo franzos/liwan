@@ -346,6 +346,9 @@ const dimensionLabels: Record<Dimension, (value: DimensionTableRow, onSelect?: (
 			<DimensionValueButton onSelect={onSelect}>{value.dimensionValue}</DimensionValueButton>
 		</>
 	),
+	entity_id: (value, onSelect) => (
+		<DimensionValueButton onSelect={onSelect}>{value.displayName || value.dimensionValue}</DimensionValueButton>
+	),
 	screen_width: (value, onSelect) => {
 		const key = value.dimensionValue.toLowerCase();
 		const Icon = screenWidthIcons.get(key) ?? MonitorIcon;

@@ -116,7 +116,16 @@ export const MyAccount = () => {
 	const [passwordOpen, setPasswordOpen] = useState(false);
 	const [nameDraft, setNameDraft] = useState<string>();
 
-	const { username: queriedUsername, displayName, hasPassword, isLoading, isLoadingError, error, refetch } = useMe();
+	const {
+		username: queriedUsername,
+		displayName,
+		hasPassword,
+		externalAccount,
+		isLoading,
+		isLoadingError,
+		error,
+		refetch,
+	} = useMe();
 	const username = queriedUsername ?? getUsername();
 
 	const profile = useMutation({
@@ -195,47 +204,78 @@ export const MyAccount = () => {
 							/>
 						</SettingsField>
 					</form>
-					<div className={settingsStyles.dangerZone}>
-						<div>
-							<strong>Change password</strong>
-							<p>
-								{hasPassword === false
-									? "Manage your password through your identity provider."
-									: hasPassword === undefined && !isLoading
-										? "Could not load your password settings."
-										: "Changing your password signs you out on other devices."}
-							</p>
+					{externalAccount && (
+						<div className={settingsStyles.dangerZone}>
+							<div>
+								<strong>Sign-in</strong>
+								<p>
+									{hasPassword
+										? `You can also sign in through ${externalAccount.provider}.`
+										: `You sign in through ${externalAccount.provider}, so there is no password to change here.`}
+								</p>
+							</div>
+							{externalAccount.manageUrl && /^https?:\/\//i.test(externalAccount.manageUrl) && (
+								<a
+									className="button-secondary"
+									href={externalAccount.manageUrl}
+									target="_blank"
+									rel="noopener noreferrer"
+								>
+									Manage your account at {externalAccount.provider}
+								</a>
+							)}
 						</div>
-						<Dialog
-							title="Change password"
-							description="Changing your password signs you out on other devices."
-							open={passwordOpen}
-							onOpenChange={setPasswordOpen}
-							trigger={
-								<button type="button" className="button-secondary" disabled={hasPassword !== true}>
-									Change
-								</button>
-							}
-						>
-							<form onSubmit={updatePassword}>
-								<SettingsField label="Current password*">
-									<input required type="password" name="currentPassword" autoComplete="current-password" />
-								</SettingsField>
-								<SettingsField label="New password*">
-									<input minLength={8} required type="password" name="newPassword" autoComplete="new-password" />
-								</SettingsField>
-								<SettingsField label="Confirm new password*">
-									<input minLength={8} required type="password" name="confirmNewPassword" autoComplete="new-password" />
-								</SettingsField>
-								<div className="action-row">
-									<Dialog.Close className="button-secondary">Cancel</Dialog.Close>
-									<button type="submit" className="button-primary" disabled={isPending}>
-										Update password
+					)}
+					{/* Wait for /auth/me so an SSO-only account never shows the password row. */}
+					{!isLoading && !(externalAccount && hasPassword === false) && (
+						<div className={settingsStyles.dangerZone}>
+							<div>
+								<strong>Change password</strong>
+								<p>
+									{hasPassword === false
+										? "Manage your password through your identity provider."
+										: hasPassword === undefined
+											? "Could not load your password settings."
+											: "Changing your password signs you out on other devices."}
+								</p>
+							</div>
+							<Dialog
+								title="Change password"
+								description="Changing your password signs you out on other devices."
+								open={passwordOpen}
+								onOpenChange={setPasswordOpen}
+								trigger={
+									<button type="button" className="button-secondary" disabled={hasPassword !== true}>
+										Change
 									</button>
-								</div>
-							</form>
-						</Dialog>
-					</div>
+								}
+							>
+								<form onSubmit={updatePassword}>
+									<SettingsField label="Current password*">
+										<input required type="password" name="currentPassword" autoComplete="current-password" />
+									</SettingsField>
+									<SettingsField label="New password*">
+										<input minLength={8} required type="password" name="newPassword" autoComplete="new-password" />
+									</SettingsField>
+									<SettingsField label="Confirm new password*">
+										<input
+											minLength={8}
+											required
+											type="password"
+											name="confirmNewPassword"
+											autoComplete="new-password"
+										/>
+									</SettingsField>
+									<div className="action-row">
+										<Dialog.Close className="button-secondary">Cancel</Dialog.Close>
+										<button type="submit" className="button-primary" disabled={isPending}>
+											Update password
+										</button>
+									</div>
+								</form>
+							</Dialog>
+						</div>
+					)}
 					<div className={settingsStyles.dangerZone}>
 						<div>
 							<strong>Delete account</strong>

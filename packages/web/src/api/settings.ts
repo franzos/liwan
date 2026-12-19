@@ -44,12 +44,6 @@ export const collectionQuery = {
 	staleTime: 30_000,
 };
 
-export const authenticationQuery = {
-	queryKey: ["authentication-settings"],
-	queryFn: () => api["/api/dashboard/admin/auth"].get().json(),
-	staleTime,
-};
-
 const pageQueries = new Map<string, { queryKey: string[]; queryFn: () => Promise<unknown>; retry?: boolean }[]>([
 	["/settings/projects", [projectsQuery]],
 	["/settings/entities", [entitiesQuery]],
@@ -57,7 +51,6 @@ const pageQueries = new Map<string, { queryKey: string[]; queryFn: () => Promise
 	["/settings/teams", [teamsQuery]],
 	["/settings/api-keys", [apiKeysQuery]],
 	["/settings/collection", [collectionQuery]],
-	["/settings/authentication", [authenticationQuery, teamsQuery]],
 ]);
 
 /** Load the account and the destination's first render data in parallel. */

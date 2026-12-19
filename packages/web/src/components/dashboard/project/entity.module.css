@@ -1,7 +1,10 @@
 .entitySelect {
+  box-sizing: border-box;
   width: auto;
   min-width: 9rem;
   max-width: 14rem;
+  height: max(2.15rem, calc(var(--font-size-md) * 1.25 + 0.96rem + 2px));
+  min-height: 0;
   margin: 0;
   border-radius: var(--radius);
 }

@@ -9,6 +9,7 @@ import { api, useMutation } from "@/api";
 import { Dialog } from "@/components/ui/dialog";
 import { IconButton } from "@/components/ui/icon-button";
 import { LoadingSpinner } from "@/components/ui/loading";
+import { CopyableValue } from "@/components/ui/snippet";
 import type { Column } from "@/components/ui/table";
 import { Table } from "@/components/ui/table";
 import { createToast } from "@/components/ui/toast";
@@ -171,7 +172,7 @@ const TeamSettingsContent = ({ teamId }: { teamId: string }) => {
 						</>
 					}
 				>
-					<input value={team.id} readOnly onFocus={(event) => event.currentTarget.select()} />
+					<CopyableValue label="Team ID" value={team.id} disabled />
 				</SettingsField>
 				<Tags
 					labelText="Members"
