@@ -3,28 +3,45 @@ import type { OASClient } from "fets";
 import { appPath } from "@/config";
 import type { DashboardSpec } from "@/constants";
 
-type RequestParams = { params?: Record<string, string>; json?: unknown };
+type RequestParams = {
+	params?: Record<string, string>;
+	query?: Record<string, string | number | boolean>;
+	json?: unknown;
+};
 
-const request = async (path: string, method: string, { params, json }: RequestParams = {}) => {
+const request = async (path: string, method: string, { params, query, json }: RequestParams = {}) => {
+	method = method.toUpperCase();
 	for (const [key, value] of Object.entries(params ?? {})) {
 		if (value) path = path.replace(`{${key}}`, encodeURIComponent(value));
 	}
+	if (query) {
+		const search = new URLSearchParams();
+		for (const [key, value] of Object.entries(query)) search.set(key, String(value));
+		if (search.size > 0) path += `?${search}`;
+	}
 
 	const res = await fetch(appPath(path), {
-		method: method.toUpperCase(),
+		method,
 		credentials: "same-origin",
 		headers: json ? { "Content-Type": "application/json" } : {},
 		body: json ? JSON.stringify(json) : undefined,
 	});
 
+	if (
+		(path === "/api/dashboard/auth/me" && method === "GET" && (res.ok || res.status === 401)) ||
+		(path === "/api/dashboard/auth/me/profile" && method === "PUT" && res.ok)
+	) {
+		window.dispatchEvent(new Event("liwan:profile-change"));
+	}
 	if (!res.ok) {
-		const body = await res.json().catch(() => Promise.reject({ status: res.status, message: res.statusText }));
-		return Promise.reject({ status: res.status, message: body?.message ?? res.statusText });
+		const body = await res.json().catch(() => undefined);
+		const message = typeof body?.message === "string" && body.message.trim() ? body.message : res.statusText;
+		return Promise.reject({ status: res.status, message: message || `Request failed (${res.status})` });
 	}
 	return res;
 };
 
-// Minimal client based on fets' `createClient`, supporting only `params` and `json`.
+// Minimal client based on fets' `createClient`, supporting `params`, `query`, and `json`.
 // fets is only used for types, its runtime pulls in qs and other dependencies we don't need.
 export const api = new Proxy({} as OASClient<DashboardSpec>, {
 	get: (_, path: string) =>

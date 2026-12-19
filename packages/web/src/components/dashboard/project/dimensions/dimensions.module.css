@@ -1,4 +1,5 @@
 .card {
+  position: relative;
   display: flex;
   flex-direction: column;
   margin-bottom: 0;
@@ -60,6 +61,8 @@
 
 .percentage {
   --bar-radius: 9px;
+  --bar-opacity: 12%;
+  --change-fill: transparent;
   flex: 1;
   position: relative;
   z-index: 1;
@@ -76,7 +79,8 @@
     left: 0;
     width: min(100%, calc(var(--percentage) + var(--bar-radius) + var(--bar-radius)));
     height: 100%;
-    background: light-dark(rgb(11 20 56 / 9%), rgb(165 209 255 / 9%));
+    background-color: color-mix(in srgb, var(--report-bar-color) var(--bar-opacity), transparent);
+    background-image: linear-gradient(to right, transparent var(--overlap), var(--change-fill) var(--overlap));
     z-index: -1;
     transition:
       width 0.3s ease-in-out,
@@ -88,12 +92,21 @@
     width: 0;
   }
 
-  &:hover::after {
-    background: light-dark(rgb(11 20 56 / 15%), rgb(165 209 255 / 18%));
+  &:hover {
+    --bar-opacity: 18%;
   }
 
   &.selected::after {
-    background: light-dark(rgb(11 20 56 / 22%), rgb(165 209 255 / 30%));
+    outline: 1px solid var(--report-bar-color);
+    outline-offset: -1px;
+  }
+
+  &[data-change="better"] {
+    --change-fill: color-mix(in srgb, var(--success) 12%, transparent);
+  }
+
+  &[data-change="worse"] {
+    --change-fill: color-mix(in srgb, var(--danger) 12%, transparent);
   }
 }
 
@@ -111,6 +124,34 @@
   }
 }
 
+.metricValues {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: center;
+  white-space: nowrap;
+  line-height: 1.1;
+}
+
+.metricChange {
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+
+  &[data-improved="true"] {
+    color: var(--success);
+  }
+
+  &[data-improved="false"] {
+    color: var(--danger);
+  }
+}
+
+.dimensionTable,
+.detailRows {
+  /* The bars extend just above their rows. */
+  --report-loading-inset: -0.25rem 0 0;
+}
+
 .dimensionTable {
   flex: 1;
   display: flex;
@@ -118,38 +159,8 @@
   /* whole pixels keep the gaps between bars identical */
   --row-height: round(2.1rem, 1px);
   --row-gap: round(0.2rem, 1px);
-  min-height: calc(var(--count) * (var(--row-height) + var(--row-gap)));
+  min-height: calc(var(--count, 6) * (var(--row-height) + var(--row-gap)));
   position: relative;
-
-  .loadingOverlay {
-    position: absolute;
-    /* bars sit half their bottom padding above the rows, so cover that too */
-    inset: -0.25rem 0 0;
-    z-index: 2;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    background: var(--surface);
-    opacity: 0;
-    pointer-events: none;
-    animation: showLoadingOverlay 0.2s ease forwards 0.3s;
-
-    &[data-no-delay="true"] {
-      animation-delay: 0s;
-    }
-  }
-}
-
-@keyframes showLoadingOverlay {
-  to {
-    opacity: 0.7;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .loadingOverlay {
-    animation-duration: 0s;
-  }
 }
 
 .showMore {
@@ -172,18 +183,72 @@
 }
 
 .showMoreHidden {
-  opacity: 0;
-  pointer-events: none;
+  visibility: hidden;
+}
+
+.cardFooter {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  min-height: 1.75rem;
+  margin-top: auto;
+  margin-bottom: -0.35rem;
+
+  > .showMore {
+    grid-column: 2;
+    margin: 0;
+    padding: 0;
+  }
+}
+
+.pagination {
+  grid-column: 3;
+  grid-row: 1;
+  justify-self: end;
+  display: flex;
+  gap: 0.15rem;
+  /* Align the last chevron with the right edge of the metric values. */
+  margin-inline-end: calc((16px - 1.75rem) / 2);
+
+  > button {
+    all: unset;
+    display: grid;
+    place-items: center;
+    width: 1.75rem;
+    height: 1.75rem;
+    color: var(--text-muted);
+    cursor: pointer;
+
+    &:hover:not(:disabled) {
+      color: var(--text-strong);
+    }
+
+    &:disabled {
+      opacity: 0.4;
+      cursor: default;
+    }
+
+    &:focus-visible {
+      outline: 2px solid var(--focus);
+      border-radius: var(--radius-control);
+    }
+  }
 }
 
 .metricColumn {
   flex: none;
-  width: 6rem;
+  width: 4ch;
   text-align: right;
+}
 
-  & + & {
-    width: 4rem;
-  }
+.dimensionHeader > .metricColumn {
+  display: flex;
+  justify-content: flex-end;
+  white-space: nowrap;
+}
+
+.metricHeading {
+  font-variant-caps: all-small-caps;
 }
 
 .dimensionRow {
@@ -228,24 +293,32 @@
   }
 }
 
-.hostname {
+.hostname,
+.screenWidthRange {
   opacity: 0.7;
+}
+
+.hostname {
   font-size: 0.6rem;
 }
 
-.dimensionItemSelect {
+.screenWidthRange {
+  font-size: 0.7rem;
+}
+
+.dimensionItemSelect,
+.dimensionItemLabel {
   all: unset;
   position: relative;
   color: var(--text-strong);
   padding: 0.5rem 0;
-  max-width: calc(100% - 3rem);
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
-  span {
-    white-space: nowrap;
-  }
-
+.dimensionItemSelect {
   &:hover {
     text-decoration: underline;
     text-decoration-color: var(--text-strong);
@@ -265,6 +338,25 @@
   opacity: 0.6;
 }
 
+.reportError {
+  border-radius: var(--radius);
+}
+
+.card:has(.reportError) :is(.tabsList, .dimensionHeader) {
+  position: relative;
+  z-index: 3;
+}
+
+.detailRows[data-error] {
+  > :not([role="alert"]) {
+    opacity: 0.15;
+  }
+
+  > [role="alert"] {
+    background: transparent;
+  }
+}
+
 .detailsModal.detailsModal {
   width: min(35rem, 100%);
   max-width: 35rem;
@@ -273,6 +365,24 @@
 .detailsModal .dimensionTable {
   min-height: 0;
 }
+
+.detailRows {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+
+  .dimensionEmpty {
+    margin: 0;
+    padding-block: 1rem;
+    text-align: center;
+  }
+
+  &[aria-busy="true"],
+  &[data-error] {
+    min-height: 4rem;
+  }
+}
+
 .detailsModal .dimensionHeader {
   gap: 0.5rem;
   margin-bottom: 0.5rem;

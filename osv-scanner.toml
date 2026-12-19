@@ -1,0 +1,3 @@
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+reason = "Chrono is unmaintained but still receives security updates"

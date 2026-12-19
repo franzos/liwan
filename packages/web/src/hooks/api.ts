@@ -1,69 +1,57 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo } from "react";
 
 import { api } from "@/api/client";
+import { projectQuery, projectsQuery } from "@/api/projects";
 import { queryClient, useQuery } from "@/api/query";
 import type { DateRange } from "@/api/ranges";
-import { createToast } from "@/components/ui/toast";
-import type {
-	Dimension,
-	DimensionFilter,
-	DimensionTableRow,
-	GraphInterval,
-	Metric,
-	ProjectResponse,
-} from "@/constants";
+import { apiKeysQuery, entitiesQuery, meQuery, teamsQuery, usersQuery } from "@/api/settings";
+import type { Dimension, DimensionFilter, GraphInterval, Metric, ProjectResponse } from "@/constants";
+import {
+	type ComparisonRange,
+	type ComparisonRow,
+	getReportRanges,
+	getStatsReportRanges,
+	mergeComparisonRows,
+} from "../components/dashboard/project/comparison";
 import { toDataPoints } from "../components/dashboard/project/graph";
 
 const numericCollator = new Intl.Collator(undefined, { numeric: true });
 
-const getStatusCode = (error: unknown) => (error as { status?: number } | undefined)?.status;
-
 export const useMe = () => {
-	const { data, isLoading, error } = useQuery({
-		queryKey: ["me"],
-		staleTime: 5 * 60_000,
+	const { data, isPending, isLoadingError, error, refetch } = useQuery({
+		...meQuery,
 		refetchOnMount: false,
-		retry: false,
-		queryFn: () => api["/api/dashboard/auth/me"].get().json(),
 	});
 
-	const [mounted, setMounted] = useState(false);
-	useEffect(() => {
-		setMounted(true);
-	}, []);
-
-	const authError = getStatusCode(error) === 401;
 	return {
 		role: data?.role,
 		username: data?.username,
-		externalAccount: data?.externalAccount ?? undefined,
-		isLoading: isLoading || !mounted,
-		authError,
+		displayName: data?.displayName,
+		hasPassword: data?.hasPassword,
+		refetch,
+		isLoading: isPending,
+		isLoadingError,
+		error,
 	};
 };
 
 export const useProjects = () => {
-	const { data, isLoading, error } = useQuery({
-		queryKey: ["projects"],
-		queryFn: () => api["/api/dashboard/projects"].get().json(),
-	});
+	const { data, isPending, error, isLoadingError } = useQuery(projectsQuery);
 
-	return { projects: data?.projects ?? [], isLoading, error };
+	return { projects: data?.projects ?? [], isLoading: isPending, error, isLoadingError };
 };
 
 export const useProject = (projectId?: string) => {
 	const { data, isLoading, error } = useQuery({
 		enabled: projectId !== undefined,
-		queryKey: ["project", projectId],
-		queryFn: () =>
-			api["/api/dashboard/project/{project_id}"].get({ params: { project_id: projectId as string } }).json(),
+		...projectQuery(projectId ?? ""),
 	});
 
 	return {
 		project: data,
 		isLoading,
 		error,
-		notFound: getStatusCode(error) === 404,
+		notFound: error != null && typeof error === "object" && "status" in error && error.status === 404,
 	};
 };
 
@@ -72,72 +60,79 @@ export const useCustomEvents = ({
 	range,
 	filters,
 	enabled = true,
+	comparisonRange,
 }: {
 	projectId?: string;
 	range: DateRange;
 	filters: DimensionFilter[];
 	enabled?: boolean;
+	comparisonRange?: ComparisonRange;
 }) => {
-	const { data, isFetching, error } = useQuery({
-		queryKey: ["custom_events", projectId, range.cacheKey(), filters],
+	const { data, isFetching, isLoading, isPlaceholderData, error } = useQuery({
+		queryKey: ["custom_events", projectId, range.cacheKey(), comparisonRange?.cacheKey(), filters],
 		enabled: projectId !== undefined && enabled,
-		refetchInterval: range.endsToday() ? 60_000 : undefined,
-		queryFn: () =>
-			api["/api/dashboard/project/{project_id}/custom-events"]
+		refetchInterval: range.endsToday() || comparisonRange?.endsToday() ? 60_000 : undefined,
+		placeholderData: (prev, previousQuery) => {
+			if (!prev || previousQuery?.queryKey[1] !== projectId) return undefined;
+			if (!comparisonRange && previousQuery?.queryKey[3] !== undefined) {
+				return {
+					...prev,
+					rows: prev.rows.map((row) => ({ ...row, comparisonCompletions: undefined, comparisonUniques: undefined })),
+				};
+			}
+			return prev;
+		},
+		queryFn: async () => {
+			const result = await api["/api/dashboard/project/{project_id}/custom-events"]
 				.post({
 					params: { project_id: projectId ?? "" },
-					json: { range: range.toAPI(), filters },
+					json: { ranges: getReportRanges(range, comparisonRange), filters },
 				})
-				.json()
-				.then((result) => {
-					if (typeof result === "string") throw new Error(result);
-					return result;
-				}),
+				.json();
+			if (typeof result === "string") throw new Error(result);
+			const [current, previous] = result.reports;
+			const previousRows = new Map(previous?.rows.map((row) => [row.name, row]));
+			return {
+				...current,
+				truncated: current.truncated || previous?.truncated || false,
+				rows: current.rows
+					.map((row) => ({
+						...row,
+						comparisonCompletions: previousRows.get(row.name)?.completions,
+						comparisonUniques: previousRows.get(row.name)?.uniques,
+					}))
+					.sort(
+						(a, b) =>
+							Number(a.completions == null) - Number(b.completions == null) ||
+							(b.completions ?? 0) - (a.completions ?? 0) ||
+							numericCollator.compare(a.name, b.name),
+					),
+			};
+		},
 	});
-	return { data, isLoading: isFetching, error };
+	return { data, isLoading: isLoading || (isFetching && isPlaceholderData), error };
 };
 
 export const useEntities = () => {
-	const { data, isLoading, error } = useQuery({
-		queryKey: ["entities"],
-		refetchOnMount: true,
-		retry: false,
-		queryFn: () => api["/api/dashboard/entities"].get().json(),
-	});
+	const { data, isPending, error, isLoadingError } = useQuery(entitiesQuery);
 
-	const authError = getStatusCode(error) === 401;
-	return { entities: data?.entities ?? [], isLoading, error, authError };
+	return { entities: data?.entities ?? [], isLoading: isPending, error, isLoadingError };
 };
 
 export const useUsers = () => {
-	const { data, isLoading, error } = useQuery({
-		queryKey: ["users"],
-		refetchOnMount: true,
-		retry: false,
-		queryFn: () => api["/api/dashboard/users"].get().json(),
-	});
+	const { data, isPending, error, isLoadingError } = useQuery(usersQuery);
 
-	const authError = getStatusCode(error) === 401;
-	return { users: data?.users ?? [], isLoading, error, authError };
+	return { users: data?.users ?? [], isLoading: isPending, error, isLoadingError };
 };
 
 export const useTeams = () => {
-	const { data, isLoading, error } = useQuery({
-		queryKey: ["teams"],
-		queryFn: () => api["/api/dashboard/teams"].get().json(),
-	});
-	return { teams: data?.teams ?? [], isLoading, error };
+	const { data, isPending, error, isLoadingError } = useQuery(teamsQuery);
+	return { teams: data?.teams ?? [], isLoading: isPending, error, isLoadingError };
 };
 
 export const useApiKeys = () => {
-	const { data, isLoading, error } = useQuery({
-		queryKey: ["api_keys"],
-		queryFn: () => api["/api/dashboard/api-keys"].get().json(),
-	});
-	useEffect(() => {
-		if (error) createToast("Failed to load API keys", "error");
-	}, [error]);
-	return { keys: data?.keys ?? [], isLoading, error };
+	const { data, isPending, error, isLoadingError } = useQuery(apiKeysQuery);
+	return { keys: data?.keys ?? [], isLoading: isPending, error, isLoadingError };
 };
 
 export const useDimension = ({
@@ -148,25 +143,56 @@ export const useDimension = ({
 	filters,
 	eventName = "pageview",
 	propertyKey,
+	comparisonRange,
+	enabled = true,
 }: {
 	project: ProjectResponse;
 	dimension: Dimension;
 	propertyKey?: string;
+	comparisonRange?: ComparisonRange;
+	enabled?: boolean;
 	metric: Metric;
 	filters: DimensionFilter[];
 	range: DateRange;
 	eventName?: string;
 }): {
-	data: DimensionTableRow[] | undefined;
+	data: ComparisonRow[] | undefined;
 	biggest: number;
 	isLoading: boolean;
 	error: unknown;
 } => {
-	const { data, isFetching, error } = useQuery({
-		placeholderData: (prev, previousQuery) => (previousQuery?.queryKey.at(-1) === eventName ? prev : undefined),
-		queryKey: ["dimension", project.id, dimension, propertyKey, metric, range.cacheKey(), filters, eventName],
-		queryFn: () =>
-			api["/api/dashboard/project/{project_id}/dimension"]
+	const { data, isFetching, isPending, isPlaceholderData, error } = useQuery({
+		enabled,
+		placeholderData: (prev, previousQuery) => {
+			const key = previousQuery?.queryKey;
+			if (
+				!prev ||
+				key?.[1] !== project.id ||
+				key[2] !== dimension ||
+				key[3] !== propertyKey ||
+				key[4] !== metric ||
+				key.at(-1) !== eventName
+			) {
+				return undefined;
+			}
+			return !comparisonRange && key[6] !== undefined
+				? prev.map((row) => ({ ...row, comparisonValue: undefined }))
+				: prev;
+		},
+		queryKey: [
+			"dimension",
+			project.id,
+			dimension,
+			propertyKey,
+			metric,
+			range.cacheKey(),
+			comparisonRange?.cacheKey(),
+			filters,
+			eventName,
+		],
+		refetchInterval: range.endsToday() || comparisonRange?.endsToday() ? 60_000 : undefined,
+		queryFn: async () => {
+			const result = await api["/api/dashboard/project/{project_id}/dimension"]
 				.post({
 					params: { project_id: project.id },
 					json: {
@@ -175,28 +201,26 @@ export const useDimension = ({
 						filters,
 						metric,
 						event: eventName,
-						range: range.toAPI(),
+						ranges: getReportRanges(range, comparisonRange),
 					},
 				})
-				.json()
-				.then((req) => {
-					if (typeof req === "string") {
-						console.error("Error fetching graph data:", req);
-						return Promise.reject(new Error(req));
-					}
-					return req;
-				}),
+				.json();
+			if (typeof result === "string") throw new Error(result);
+			const [current, previous] = result.reports;
+			return mergeComparisonRows(current, previous);
+		},
 	});
 
 	return useMemo(() => {
-		const biggest = data?.data?.reduce((acc, d) => Math.max(acc, d.value), 0) ?? 0;
-		const sortedData = data?.data?.toSorted(
+		const biggest = data?.reduce((acc, d) => Math.max(acc, d.value ?? 0, d.comparisonValue ?? 0), 0) ?? 0;
+		const sortedData = data?.toSorted(
 			(a, b) =>
-				(metric === "bounce_rate" ? a.value - b.value : b.value - a.value) ||
+				Number(a.value == null) - Number(b.value == null) ||
+				(metric === "bounce_rate" ? (a.value ?? 0) - (b.value ?? 0) : (b.value ?? 0) - (a.value ?? 0)) ||
 				numericCollator.compare(a.dimensionValue, b.dimensionValue),
 		);
-		return { data: sortedData, biggest, isLoading: isFetching, error };
-	}, [data, isFetching, error, metric]);
+		return { data: sortedData, biggest, isLoading: isPending || (isFetching && isPlaceholderData), error };
+	}, [data, isFetching, isPending, isPlaceholderData, error, metric]);
 };
 export const useProjectGraph = ({
 	projectId,
@@ -206,6 +230,7 @@ export const useProjectGraph = ({
 	eventName = "pageview",
 	enabled = true,
 	interval: selectedInterval = "auto",
+	comparisonRange,
 }: {
 	projectId?: string;
 	metric: Metric;
@@ -214,19 +239,35 @@ export const useProjectGraph = ({
 	eventName?: string;
 	enabled?: boolean;
 	interval?: GraphInterval | "auto";
+	comparisonRange?: ComparisonRange;
 }) => {
 	let refetchInterval: number | undefined;
 	let staleTime = 1000 * 60 * 10;
-	if (range.endsToday()) {
+	if (range.endsToday() || comparisonRange?.endsToday()) {
 		refetchInterval = 1000 * 60;
 		staleTime = 0;
 	}
+	const intervalRange = comparisonRange?.fullPeriod ? comparisonRange : range;
+	const availableIntervals = intervalRange.getGraphIntervals();
+	const autoInterval = range.getGraphInterval();
 	const interval =
-		selectedInterval === "auto" || !range.getGraphIntervals().includes(selectedInterval)
-			? range.getGraphInterval()
-			: selectedInterval;
+		selectedInterval !== "auto" && availableIntervals.includes(selectedInterval)
+			? selectedInterval
+			: availableIntervals.includes(autoInterval)
+				? autoInterval
+				: intervalRange.getGraphInterval();
 	const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-	const queryKey = ["project_graph", projectId, range.cacheKey(), metric, filters, interval, timezone, eventName];
+	const queryKey = [
+		"project_graph",
+		projectId,
+		range.cacheKey(),
+		comparisonRange?.cacheKey(),
+		metric,
+		filters,
+		interval,
+		timezone,
+		eventName,
+	];
 
 	const {
 		data: graphResult,
@@ -239,27 +280,44 @@ export const useProjectGraph = ({
 		staleTime,
 		enabled: projectId !== undefined && enabled,
 		queryKey,
-		queryFn: () =>
-			api["/api/dashboard/project/{project_id}/graph"]
+		queryFn: async () => {
+			const result = await api["/api/dashboard/project/{project_id}/graph"]
 				.post({
-					json: { range: range.toAPI(), metric, interval, timezone, filters, event: eventName },
 					params: { project_id: projectId ?? "" },
+					json: {
+						ranges: getReportRanges(range, comparisonRange),
+						metric,
+						interval,
+						timezone,
+						filters,
+						event: eventName,
+					},
 				})
-				.json()
-				.then((req) => {
-					if (typeof req === "string") {
-						console.error("Error fetching graph data:", req);
-						return Promise.reject(new Error(req));
-					}
-					return { data: toDataPoints(req.data), metric, range, interval };
-				}),
-		placeholderData: (prev, previousQuery) => (previousQuery?.queryKey.at(-1) === eventName ? prev : undefined),
+				.json();
+			if (typeof result === "string") throw new Error(result);
+			const [current, previous] = result.reports;
+			return {
+				data: toDataPoints(current),
+				comparisonData: previous && toDataPoints(previous),
+				comparisonRange,
+				metric,
+				range,
+				interval,
+			};
+		},
+		placeholderData: (prev, previousQuery) =>
+			previousQuery?.queryKey.at(-1) === eventName && previousQuery.queryKey[3] === comparisonRange?.cacheKey()
+				? prev
+				: undefined,
 	});
 
 	const isUpdating = isFetching && isPlaceholderData;
 
 	return {
+		availableIntervals,
 		graph: graphResult?.data,
+		comparisonGraph: graphResult?.comparisonData,
+		displayComparisonRange: graphResult?.comparisonRange,
 		displayMetric: graphResult?.metric ?? metric,
 		displayRange: graphResult?.range ?? range,
 		displayInterval: graphResult?.interval ?? interval,
@@ -269,18 +327,39 @@ export const useProjectGraph = ({
 	};
 };
 
+export const useCurrentVisitors = (
+	projectId?: string,
+	{ pages = false, enabled = true, refetchInterval = 15_000 } = {},
+) => {
+	return useQuery({
+		queryKey: ["current_visitors", projectId, pages],
+		enabled: projectId !== undefined && enabled,
+		refetchInterval,
+		staleTime: 15_000,
+		queryFn: async () => {
+			const live = await api["/api/dashboard/project/{project_id}/current-visitors"]
+				.get({ params: { project_id: projectId ?? "" }, query: pages ? { pages } : undefined })
+				.json();
+			if (typeof live === "string") throw new Error(live);
+			return live;
+		},
+	});
+};
+
 export const useProjectStats = ({
 	projectId,
 	range,
 	filters = [],
 	eventName = "pageview",
 	enabled = true,
+	comparisonRange,
 }: {
 	projectId?: string;
 	range: DateRange;
 	filters?: DimensionFilter[];
 	eventName?: string;
 	enabled?: boolean;
+	comparisonRange?: ComparisonRange;
 }) => {
 	const {
 		data: stats,
@@ -289,24 +368,29 @@ export const useProjectStats = ({
 		isFetching,
 		isPlaceholderData,
 	} = useQuery({
-		queryKey: ["project_stats", projectId, range.cacheKey(), filters, eventName],
+		queryKey: ["project_stats", projectId, range.cacheKey(), comparisonRange?.cacheKey(), filters, eventName],
+		refetchInterval: range.endsToday() || comparisonRange?.endsToday() ? 60_000 : undefined,
 
 		enabled: projectId !== undefined && enabled,
-		queryFn: () =>
-			api["/api/dashboard/project/{project_id}/stats"]
+		queryFn: async () => {
+			const result = await api["/api/dashboard/project/{project_id}/stats"]
 				.post({
-					json: { range: range.toAPI(), filters, event: eventName },
 					params: { project_id: projectId ?? "" },
+					json: { ranges: getStatsReportRanges(range, comparisonRange), filters, event: eventName },
 				})
-				.json()
-				.then((req) => {
-					if (typeof req === "string") {
-						console.error("Error fetching graph data:", req);
-						return Promise.reject(new Error(req));
-					}
-					return req;
-				}),
-		placeholderData: (prev, previousQuery) => (previousQuery?.queryKey.at(-1) === eventName ? prev : undefined),
+				.json();
+			if (typeof result === "string") throw new Error(result);
+			return result;
+		},
+		placeholderData: (prev, previousQuery) => {
+			if (!prev || previousQuery?.queryKey[1] !== projectId || previousQuery?.queryKey.at(-1) !== eventName)
+				return undefined;
+			const wasComparing = previousQuery.queryKey[3] !== undefined;
+			if (range.variant === "allTime" || wasComparing !== Boolean(comparisonRange)) {
+				return { ...prev, reports: prev.reports.slice(0, 1) };
+			}
+			return prev;
+		},
 	});
 
 	return {
@@ -317,8 +401,12 @@ export const useProjectStats = ({
 	};
 };
 
-export const invalidateProjects = () => queryClient.invalidateQueries({ queryKey: ["projects"] });
-export const invalidateEntities = () => queryClient.invalidateQueries({ queryKey: ["entities"] });
-export const invalidateUsers = () => queryClient.invalidateQueries({ queryKey: ["users"] });
-export const invalidateTeams = () => queryClient.invalidateQueries({ queryKey: ["teams"] });
-export const invalidateApiKeys = () => queryClient.invalidateQueries({ queryKey: ["api_keys"] });
+export const invalidateProjects = () =>
+	Promise.all([
+		queryClient.invalidateQueries({ queryKey: projectsQuery.queryKey }),
+		queryClient.invalidateQueries({ queryKey: ["project"] }),
+	]);
+export const invalidateEntities = () => queryClient.invalidateQueries({ queryKey: entitiesQuery.queryKey });
+export const invalidateUsers = () => queryClient.invalidateQueries({ queryKey: usersQuery.queryKey });
+export const invalidateTeams = () => queryClient.invalidateQueries({ queryKey: teamsQuery.queryKey });
+export const invalidateApiKeys = () => queryClient.invalidateQueries({ queryKey: apiKeysQuery.queryKey });

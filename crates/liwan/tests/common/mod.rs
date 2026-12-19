@@ -1,7 +1,12 @@
 #![allow(unused)]
 
+use axum::{
+    Router,
+    body::{Body, Bytes, to_bytes},
+    extract::ConnectInfo,
+    http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header},
+};
 use axum_extra::extract::cookie::Cookie;
-use axum_test::TestServer;
 use liwan::{
     app::{
         Liwan,
@@ -9,8 +14,10 @@ use liwan::{
     },
     config::Config,
 };
-use serde_json::json;
-use std::sync::Arc;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use std::{net::SocketAddr, sync::Arc};
+use tower::ServiceExt;
 
 pub mod mock_idp;
 
@@ -24,134 +31,140 @@ pub fn app() -> std::sync::Arc<Liwan> {
 }
 
 pub fn events() -> (liwan::web::EventQueues, EventReceivers) {
-    let (events, event_rx) = tokio::sync::mpsc::channel::<Event>(1024 * 10);
-    let (exits, exit_rx) = tokio::sync::mpsc::channel::<EventExit>(1024 * 10);
+    let (events, event_rx) = tokio::sync::mpsc::channel::<Event>(10240);
+    let (exits, exit_rx) = tokio::sync::mpsc::channel::<EventExit>(10240);
     (liwan::web::EventQueues { events, exits }, EventReceivers { events: event_rx, exits: exit_rx })
 }
 
 pub struct TestClient {
-    server: TestServer,
+    router: Router,
+    peer: SocketAddr,
 }
 
 impl TestClient {
     pub fn new(app: Arc<Liwan>, queues: liwan::web::EventQueues) -> Self {
         let (router, _) = liwan::web::router(app, queues).unwrap();
-        let server = TestServer::new(router.into_make_service_with_connect_info::<std::net::SocketAddr>());
-        Self { server }
+        Self { router, peer: SocketAddr::from(([127, 0, 0, 1], 0)) }
     }
 
-    pub async fn get(&self, path: &str) -> axum_test::TestResponse {
-        self.server.get(path).await
+    /// Sends every request from `peer` instead of loopback.
+    pub fn with_peer(mut self, peer: SocketAddr) -> Self {
+        self.peer = peer;
+        self
     }
 
-    pub async fn get_with_headers(&self, path: &str, headers: Vec<(String, String)>) -> axum_test::TestResponse {
-        let mut request = self.server.get(path);
-        for (key, value) in headers {
-            if key.to_lowercase() == "cookie" {
-                // Parse and add individual cookies
-                for cookie_str in value.split(';').map(|s| s.trim()) {
-                    if let Some((name, val)) = cookie_str.split_once('=') {
-                        request = request.add_cookie(Cookie::new(name.trim(), val.trim()));
-                    }
-                }
-            } else {
-                request = request.add_header(
-                    key.parse::<axum::http::HeaderName>().unwrap(),
-                    value.parse::<axum::http::HeaderValue>().unwrap(),
-                );
-            }
-        }
-        request.await
+    pub async fn get(&self, path: &str) -> TestResponse {
+        self.get_with_headers(path, vec![]).await
     }
 
-    pub async fn post(&self, path: &str, body: serde_json::Value) -> axum_test::TestResponse {
-        self.server.post(path).json(&body).await
+    pub async fn get_with_headers(&self, path: &str, headers: Vec<(String, String)>) -> TestResponse {
+        self.request(Method::GET, path, None, headers).await
+    }
+
+    pub async fn post(&self, path: &str, body: Value) -> TestResponse {
+        self.post_with_headers(path, body, vec![]).await
+    }
+
+    pub async fn post_with_headers(&self, path: &str, body: Value, headers: Vec<(String, String)>) -> TestResponse {
+        self.request(Method::POST, path, Some(body), headers).await
     }
 
     /// A urlencoded form post, for the server-to-server receivers.
-    pub async fn post_form(&self, path: &str, body: &str) -> axum_test::TestResponse {
-        self.server
-            .post(path)
-            .content_type("application/x-www-form-urlencoded")
-            .bytes(body.to_string().into_bytes().into())
-            .await
+    pub async fn post_form(&self, path: &str, body: &str) -> TestResponse {
+        self.post_raw(path, "application/x-www-form-urlencoded", body.as_bytes()).await
     }
 
     /// A raw body post with an explicit content type, for the webhook receivers.
-    pub async fn post_raw(&self, path: &str, content_type: &str, body: &[u8]) -> axum_test::TestResponse {
-        self.server.post(path).content_type(content_type).bytes(body.to_vec().into()).await
+    pub async fn post_raw(&self, path: &str, content_type: &str, body: &[u8]) -> TestResponse {
+        let headers = vec![(header::CONTENT_TYPE.to_string(), content_type.to_string())];
+        self.send(Method::POST, path, Body::from(body.to_vec()), headers).await
     }
 
-    pub async fn put_with_headers(
+    pub async fn put_with_headers(&self, path: &str, body: Value, headers: Vec<(String, String)>) -> TestResponse {
+        self.request(Method::PUT, path, Some(body), headers).await
+    }
+
+    pub async fn delete_with_headers(&self, path: &str, headers: Vec<(String, String)>) -> TestResponse {
+        self.request(Method::DELETE, path, None, headers).await
+    }
+
+    async fn request(
         &self,
+        method: Method,
         path: &str,
-        body: serde_json::Value,
-        headers: Vec<(String, String)>,
-    ) -> axum_test::TestResponse {
-        let mut request = self.server.put(path).json(&body);
-        for (key, value) in headers {
-            if key.to_lowercase() == "cookie" {
-                for cookie_str in value.split(';').map(|s| s.trim()) {
-                    if let Some((name, val)) = cookie_str.split_once('=') {
-                        request = request.add_cookie(Cookie::new(name.trim(), val.trim()));
-                    }
-                }
-            } else {
-                request = request.add_header(
-                    key.parse::<axum::http::HeaderName>().unwrap(),
-                    value.parse::<axum::http::HeaderValue>().unwrap(),
-                );
+        body: Option<Value>,
+        mut headers: Vec<(String, String)>,
+    ) -> TestResponse {
+        let body = match body {
+            Some(body) => {
+                headers.push((header::CONTENT_TYPE.to_string(), "application/json".to_string()));
+                Body::from(body.to_string())
             }
-        }
-        request.await
+            None => Body::empty(),
+        };
+        self.send(method, path, body, headers).await
     }
 
-    pub async fn post_with_headers(
-        &self,
-        path: &str,
-        body: serde_json::Value,
-        headers: Vec<(String, String)>,
-    ) -> axum_test::TestResponse {
-        let mut request = self.server.post(path).json(&body);
+    async fn send(&self, method: Method, path: &str, body: Body, headers: Vec<(String, String)>) -> TestResponse {
+        let mut request = Request::builder().method(method).uri(path).extension(ConnectInfo(self.peer));
         for (key, value) in headers {
-            if key.to_lowercase() == "cookie" {
-                // Parse and add individual cookies
-                for cookie_str in value.split(';').map(|s| s.trim()) {
-                    if let Some((name, val)) = cookie_str.split_once('=') {
-                        request = request.add_cookie(Cookie::new(name.trim(), val.trim()));
-                    }
-                }
-            } else {
-                request = request.add_header(
-                    key.parse::<axum::http::HeaderName>().unwrap(),
-                    value.parse::<axum::http::HeaderValue>().unwrap(),
-                );
-            }
+            request = request.header(key, value);
         }
-        request.await
-    }
-
-    pub async fn delete_with_headers(&self, path: &str, headers: Vec<(String, String)>) -> axum_test::TestResponse {
-        let mut request = self.server.delete(path);
-        for (key, value) in headers {
-            if key.to_lowercase() == "cookie" {
-                for cookie_str in value.split(';').map(|s| s.trim()) {
-                    if let Some((name, val)) = cookie_str.split_once('=') {
-                        request = request.add_cookie(Cookie::new(name.trim(), val.trim()));
-                    }
-                }
-            } else {
-                request = request.add_header(
-                    key.parse::<axum::http::HeaderName>().unwrap(),
-                    value.parse::<axum::http::HeaderValue>().unwrap(),
-                );
-            }
-        }
-        request.await
+        let response = self.router.clone().oneshot(request.body(body).unwrap()).await.unwrap();
+        let (parts, body) = response.into_parts();
+        TestResponse(Response::from_parts(parts, to_bytes(body, usize::MAX).await.unwrap()))
     }
 }
 
-pub fn cookies(res: &axum_test::TestResponse) -> Vec<Cookie<'static>> {
+pub struct TestResponse(Response<Bytes>);
+
+impl TestResponse {
+    pub fn headers(&self) -> &HeaderMap {
+        self.0.headers()
+    }
+
+    #[track_caller]
+    pub fn header(&self, name: &str) -> &HeaderValue {
+        &self.headers()[name]
+    }
+
+    pub fn status_code(&self) -> StatusCode {
+        self.0.status()
+    }
+
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(self.0.body()).into_owned()
+    }
+
+    #[track_caller]
+    pub fn json<T: DeserializeOwned>(&self) -> T {
+        serde_json::from_slice(self.0.body()).unwrap_or_else(|err| {
+            panic!("Invalid JSON response: {err}, body: {}", String::from_utf8_lossy(self.0.body()))
+        })
+    }
+
+    #[track_caller]
+    pub fn assert_json(&self, expected: &Value) {
+        assert_eq!(&self.json::<Value>(), expected);
+    }
+
+    #[track_caller]
+    pub fn assert_header(&self, name: &str, value: &str) {
+        assert_eq!(self.header(name), value);
+    }
+
+    #[track_caller]
+    pub fn assert_status(&self, expected: StatusCode) {
+        assert_eq!(self.0.status(), expected, "{}", String::from_utf8_lossy(self.0.body()));
+    }
+
+    #[track_caller]
+    pub fn assert_status_success(&self) {
+        assert!(self.0.status().is_success(), "{}: {}", self.0.status(), String::from_utf8_lossy(self.0.body()));
+    }
+}
+
+pub fn cookies(res: &TestResponse) -> Vec<Cookie<'static>> {
     res.headers()
         .get_all("set-cookie")
         .iter()

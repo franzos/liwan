@@ -4,6 +4,7 @@ use axum::{
     extract::State,
     routing::{get, post},
 };
+use http::StatusCode;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use liwan::{
     app::{Liwan, models::UserRole},
@@ -57,7 +58,7 @@ impl MockForseti {
     /// Mints an `account-purged` security event token. A `null` in `overrides`
     /// removes that claim; `typ` and `alg` override the JOSE header.
     fn purge_token(&self, subject: &str, overrides: Value) -> String {
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let mut claims = json!({
             "iss": self.issuer,
             "aud": TEST_CLIENT_ID,
@@ -140,7 +141,7 @@ async fn jwks() -> Json<Value> {
 }
 
 async fn token(State(portal): State<MockForseti>) -> Json<Value> {
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let mut claims = json!({
         "iss": portal.issuer,
         "aud": TEST_CLIENT_ID,
@@ -210,11 +211,11 @@ fn app_with(providers: &[(&str, ProviderConfig)]) -> Arc<Liwan> {
     app
 }
 
-fn location(response: &axum_test::TestResponse) -> String {
+fn location(response: &common::TestResponse) -> String {
     response.headers().get("location").and_then(|value| value.to_str().ok()).unwrap_or_default().to_string()
 }
 
-fn session_cookie(response: &axum_test::TestResponse) -> Option<String> {
+fn session_cookie(response: &common::TestResponse) -> Option<String> {
     common::cookies(response)
         .into_iter()
         .find(|cookie| cookie.name() == "liwan-session" && !cookie.value().is_empty())
@@ -226,7 +227,7 @@ async fn run_flow(
     portal: &MockForseti,
     client: &common::TestClient,
     provider: &str,
-) -> axum_test::TestResponse {
+) -> common::TestResponse {
     let start = client.get(&format!("/api/dashboard/auth/external/start?provider={provider}")).await;
     let state = common::cookies(&start)
         .into_iter()
@@ -244,7 +245,7 @@ async fn run_flow(
         .await
 }
 
-async fn post_purge(client: &common::TestClient, provider: &str, token: &str) -> axum_test::TestResponse {
+async fn post_purge(client: &common::TestClient, provider: &str, token: &str) -> common::TestResponse {
     client
         .post_raw(
             &format!("/api/dashboard/auth/external/{provider}/account-deletion"),
@@ -273,10 +274,7 @@ async fn a_forseti_provider_asks_for_groups_and_offers_a_manage_link() -> Result
 
     // `/auth/me` carries the handoff link built from the portal's own document.
     let me = client
-        .get_with_headers(
-            "/api/dashboard/auth/me",
-            vec![("cookie".to_string(), format!("liwan-session={session}; liwan-username=tester"))],
-        )
+        .get_with_headers("/api/dashboard/auth/me", vec![("cookie".to_string(), format!("liwan-session={session}"))])
         .await;
     me.assert_status_success();
     let account = me.json::<Value>()["externalAccount"].clone();
@@ -330,7 +328,7 @@ async fn the_deletion_webhook_removes_an_sso_only_account() -> Result<()> {
 
     let token = portal.purge_token("kratos-identity-id", json!({}));
     let response = post_purge(&client, "company", &token).await;
-    response.assert_status_ok();
+    response.assert_status(StatusCode::OK);
     assert_eq!(response.headers().get("cache-control").and_then(|value| value.to_str().ok()), Some("no-store"));
 
     assert!(app.users.get("tester").is_err(), "the account is gone");
@@ -352,7 +350,7 @@ async fn the_deletion_webhook_only_unlinks_an_account_with_a_password() -> Resul
     assert_eq!(location(&response), "/");
 
     let token = portal.purge_token("kratos-identity-id", json!({}));
-    post_purge(&client, "company", &token).await.assert_status_ok();
+    post_purge(&client, "company", &token).await.assert_status(StatusCode::OK);
 
     // Losing the IdP must not lose an account that can still sign in locally.
     let user = app.users.get("franz")?;
@@ -372,7 +370,7 @@ async fn an_unknown_subject_is_accepted_and_ignored() -> Result<()> {
 
     // Already gone, or never ours: either way there is nothing to retry.
     let token = portal.purge_token("somebody-else", json!({}));
-    post_purge(&client, "company", &token).await.assert_status_ok();
+    post_purge(&client, "company", &token).await.assert_status(StatusCode::OK);
     assert!(app.users.get("tester").is_ok());
     Ok(())
 }
@@ -386,13 +384,13 @@ async fn a_repeated_delivery_is_accepted_once() -> Result<()> {
     run_flow(&app, &portal, &client, "company").await;
 
     let token = portal.purge_token("kratos-identity-id", json!({}));
-    post_purge(&client, "company", &token).await.assert_status_ok();
+    post_purge(&client, "company", &token).await.assert_status(StatusCode::OK);
     assert!(app.users.get("tester").is_err());
 
     // Forseti retries until it gets a 2xx; the retry must not delete a fresh
     // account that happens to have taken the name since.
     app.users.create("tester", "correct-horse-battery", UserRole::User)?;
-    post_purge(&client, "company", &token).await.assert_status_ok();
+    post_purge(&client, "company", &token).await.assert_status(StatusCode::OK);
     assert!(app.users.get("tester").is_ok(), "the retry was a no-op");
     Ok(())
 }
@@ -405,7 +403,7 @@ async fn a_security_event_token_that_does_not_verify_changes_nothing() -> Result
     let client = common::TestClient::new(app.clone(), tx);
     run_flow(&app, &portal, &client, "company").await;
 
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let subject = "kratos-identity-id";
     let cases: Vec<(&str, String)> = vec![
         ("wrong issuer", portal.purge_token(subject, json!({ "iss": "https://evil.example" }))),
@@ -426,11 +424,11 @@ async fn a_security_event_token_that_does_not_verify_changes_nothing() -> Result
     // A token nobody signed, and one with the wrong content type.
     let real = portal.purge_token(subject, json!({}));
     let tampered = format!("{}x", &real[..real.len() - 1]);
-    post_purge(&client, "company", &tampered).await.assert_status_bad_request();
+    post_purge(&client, "company", &tampered).await.assert_status(StatusCode::BAD_REQUEST);
     client
         .post_raw("/api/dashboard/auth/external/company/account-deletion", "application/json", real.as_bytes())
         .await
-        .assert_status_bad_request();
+        .assert_status(StatusCode::BAD_REQUEST);
     assert!(app.users.get("tester").is_ok());
     Ok(())
 }
@@ -454,9 +452,9 @@ async fn the_webhook_is_only_offered_by_a_forseti_provider() -> Result<()> {
     let client = common::TestClient::new(app, tx);
 
     let token = portal.purge_token("kratos-identity-id", json!({}));
-    post_purge(&client, "nobody", &token).await.assert_status_not_found();
+    post_purge(&client, "nobody", &token).await.assert_status(StatusCode::NOT_FOUND);
     // A generic OIDC provider has no portal to have sent this.
-    post_purge(&client, "plain", &token).await.assert_status_not_found();
+    post_purge(&client, "plain", &token).await.assert_status(StatusCode::NOT_FOUND);
     Ok(())
 }
 
@@ -474,16 +472,13 @@ async fn a_portal_without_a_reachable_document_still_signs_people_in() -> Result
     let session = session_cookie(&response).expect("session cookie");
 
     let me = client
-        .get_with_headers(
-            "/api/dashboard/auth/me",
-            vec![("cookie".to_string(), format!("liwan-session={session}; liwan-username=tester"))],
-        )
+        .get_with_headers("/api/dashboard/auth/me", vec![("cookie".to_string(), format!("liwan-session={session}"))])
         .await;
     assert_eq!(me.json::<Value>()["externalAccount"]["manageUrl"], Value::Null);
 
     // Without the document there is no key set, so nothing can be verified.
     let token = portal.purge_token("kratos-identity-id", json!({}));
-    post_purge(&client, "company", &token).await.assert_status_not_found();
+    post_purge(&client, "company", &token).await.assert_status(StatusCode::NOT_FOUND);
     assert!(app.users.get("tester").is_ok());
     Ok(())
 }
@@ -502,7 +497,23 @@ async fn a_second_subject_at_the_same_portal_is_a_second_account() -> Result<()>
 
     // Deleting one leaves the other alone.
     let token = portal.purge_token("kratos-identity-id", json!({}));
-    post_purge(&client, "company", &token).await.assert_status_ok();
+    post_purge(&client, "company", &token).await.assert_status(StatusCode::OK);
     assert_eq!(app.users.all()?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_webhooks_are_rate_limited() -> Result<()> {
+    let portal = spawn_mock_forseti().await;
+    let app = app_with(&[("company", forseti_provider(&portal.issuer, None))]);
+    let (tx, _rx) = common::events();
+    let client = common::TestClient::new(app.clone(), tx);
+
+    // The burst is 60 with one token a second; an unknown provider answers without any network call.
+    for _ in 0..60 {
+        post_purge(&client, "nobody", "not-a-token").await.assert_status(StatusCode::NOT_FOUND);
+    }
+    post_purge(&client, "nobody", "not-a-token").await.assert_status(StatusCode::TOO_MANY_REQUESTS);
+    post_purge(&client, "company", "not-a-token").await.assert_status(StatusCode::TOO_MANY_REQUESTS);
     Ok(())
 }

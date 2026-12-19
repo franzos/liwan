@@ -7,14 +7,14 @@ use std::fmt::Display;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Months, TimeDelta, Utc};
+use jiff::{SignedDuration, Span, Timestamp, tz::TimeZone};
 use serde::{Deserialize, Serialize};
 
 use crate::app::Liwan;
 use crate::app::models::{DataRetention, FilterType, IngestDropRule, ResolvedCollectionSettings};
 
 /// Events newer than `run_start - LATENESS_ALLOWANCE` are left for the next run
-pub const LATENESS_ALLOWANCE: TimeDelta = TimeDelta::hours(1);
+pub const LATENESS_ALLOWANCE: SignedDuration = SignedDuration::from_hours(1);
 
 /// Maps a source-side site id to a liwan entity
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,8 +33,8 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
-    pub fn watermark(&self) -> Result<DateTime<Utc>> {
-        DateTime::from_timestamp(self.last_timestamp, 0)
+    pub fn watermark(&self) -> Result<Timestamp> {
+        Timestamp::from_second(self.last_timestamp)
             .with_context(|| format!("invalid checkpoint timestamp: {}", self.last_timestamp))
     }
 }
@@ -148,8 +148,8 @@ pub fn guard_entity_not_remapped(mapping: &SiteMapping, checkpoints: &[Checkpoin
 pub fn resolve_start(
     mapping: &SiteMapping,
     checkpoint: Option<&Checkpoint>,
-    since: Option<DateTime<Utc>>,
-) -> Result<DateTime<Utc>> {
+    since: Option<Timestamp>,
+) -> Result<Timestamp> {
     match (checkpoint, since) {
         (Some(checkpoint), _) if checkpoint.entity_id != mapping.entity_id => bail!(
             "checkpoint for site {} maps to entity '{}', but the current mapping says '{}'; \
@@ -172,12 +172,15 @@ pub fn resolve_start(
 
 /// Split `(watermark, run_start - LATENESS_ALLOWANCE]` into closed intervals `(lo, hi]`
 /// of at most one calendar month each
-pub fn chunk_windows(watermark: DateTime<Utc>, run_start: DateTime<Utc>) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+pub fn chunk_windows(watermark: Timestamp, run_start: Timestamp) -> Vec<(Timestamp, Timestamp)> {
     let upper = run_start - LATENESS_ALLOWANCE;
     let mut chunks = Vec::new();
     let mut lo = watermark;
     while lo < upper {
-        let hi = lo.checked_add_months(Months::new(1)).map_or(upper, |hi| hi.min(upper));
+        let hi = lo
+            .to_zoned_datetime(TimeZone::UTC)
+            .checked_add(Span::new().months(1))
+            .map_or(upper, |hi| hi.timestamp().min(upper));
         chunks.push((lo, hi));
         lo = hi;
     }
@@ -268,7 +271,6 @@ fn drops_all_imported_events(rule: &IngestDropRule) -> bool {
 mod tests {
     use super::*;
     use crate::app::models::{IngestDropRule, IngestFilter, VisitorGroupMode};
-    use chrono::TimeZone;
     use std::num::NonZeroU32;
 
     fn checkpoint() -> Checkpoint {
@@ -410,7 +412,7 @@ mod tests {
 
     #[test]
     fn resolve_start_rejects_since_with_checkpoint() {
-        let since = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap();
+        let since = "2024-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let err = resolve_start(&mapping(3, "blog"), Some(&checkpoint()), Some(since)).unwrap_err();
         assert!(err.to_string().contains("--since cannot be combined"));
     }
@@ -424,16 +426,16 @@ mod tests {
     #[test]
     fn resolve_start_happy_paths() {
         let watermark = resolve_start(&mapping(3, "blog"), Some(&checkpoint()), None).unwrap();
-        assert_eq!(watermark.timestamp(), 1_717_800_000);
+        assert_eq!(watermark.as_second(), 1_717_800_000);
 
-        let since = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap();
+        let since = "2024-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         assert_eq!(resolve_start(&mapping(3, "blog"), None, Some(since)).unwrap(), since);
     }
 
     #[test]
     fn chunking_short_window_is_a_single_chunk() {
-        let watermark = Utc.with_ymd_and_hms(2024, 5, 1, 0, 0, 0).unwrap();
-        let run_start = Utc.with_ymd_and_hms(2024, 5, 10, 12, 0, 0).unwrap();
+        let watermark = "2024-05-01T00:00:00Z".parse::<Timestamp>().unwrap();
+        let run_start = "2024-05-10T12:00:00Z".parse::<Timestamp>().unwrap();
 
         let chunks = chunk_windows(watermark, run_start);
         assert_eq!(chunks, vec![(watermark, run_start - LATENESS_ALLOWANCE)]);
@@ -441,8 +443,8 @@ mod tests {
 
     #[test]
     fn chunking_multi_month_window_is_contiguous_and_bounded() {
-        let watermark = Utc.with_ymd_and_hms(2024, 1, 15, 6, 30, 0).unwrap();
-        let run_start = Utc.with_ymd_and_hms(2024, 6, 3, 12, 0, 0).unwrap();
+        let watermark = "2024-01-15T06:30:00Z".parse::<Timestamp>().unwrap();
+        let run_start = "2024-06-03T12:00:00Z".parse::<Timestamp>().unwrap();
         let upper = run_start - LATENESS_ALLOWANCE;
 
         let chunks = chunk_windows(watermark, run_start);
@@ -451,7 +453,7 @@ mod tests {
         assert_eq!(chunks.last().unwrap().1, upper);
         for (lo, hi) in &chunks {
             assert!(lo < hi);
-            assert!(*hi <= lo.checked_add_months(Months::new(1)).unwrap());
+            assert!(*hi <= lo.to_zoned_datetime(TimeZone::UTC).checked_add(Span::new().months(1)).unwrap().timestamp());
         }
         for pair in chunks.windows(2) {
             assert_eq!(pair[0].1, pair[1].0);
@@ -460,15 +462,15 @@ mod tests {
 
     #[test]
     fn chunking_empty_window_yields_no_chunks() {
-        let run_start = Utc.with_ymd_and_hms(2024, 5, 10, 12, 0, 0).unwrap();
+        let run_start = "2024-05-10T12:00:00Z".parse::<Timestamp>().unwrap();
         assert!(chunk_windows(run_start - LATENESS_ALLOWANCE, run_start).is_empty());
         assert!(chunk_windows(run_start, run_start).is_empty());
     }
 
     #[test]
     fn chunking_boundary_belongs_to_exactly_one_chunk() {
-        let watermark = Utc.with_ymd_and_hms(2024, 1, 15, 0, 0, 0).unwrap();
-        let run_start = Utc.with_ymd_and_hms(2024, 4, 1, 12, 0, 0).unwrap();
+        let watermark = "2024-01-15T00:00:00Z".parse::<Timestamp>().unwrap();
+        let run_start = "2024-04-01T12:00:00Z".parse::<Timestamp>().unwrap();
 
         let chunks = chunk_windows(watermark, run_start);
         let boundary = chunks[0].1;

@@ -1,6 +1,7 @@
 use anyhow::Result;
 use axum_extra::extract::cookie::Cookie;
 use common::mock_idp::{MockIdp, STATE_COOKIE, location, provider, session_headers, spawn_mock_idp};
+use http::StatusCode;
 use liwan::{
     app::{Liwan, models::UserRole},
     config::Config,
@@ -50,7 +51,7 @@ async fn start(app: &Liwan, idp: &MockIdp, client: &common::TestClient, return_t
         .append_pair("returnTo", return_to)
         .finish();
     let response = client.get(&format!("/liwan/api/dashboard/auth/external/start?{query}")).await;
-    response.assert_status_see_other();
+    response.assert_status(StatusCode::SEE_OTHER);
     let target = url::Url::parse(&location(&response)).unwrap();
     let redirect_uri = target.query_pairs().find(|(key, _)| key == "redirect_uri").map(|(_, value)| value.into_owned());
     assert_eq!(redirect_uri.as_deref(), Some("https://liwan.example.com/liwan/api/dashboard/auth/external/callback"));
@@ -60,7 +61,7 @@ async fn start(app: &Liwan, idp: &MockIdp, client: &common::TestClient, return_t
     cookie
 }
 
-async fn callback(client: &common::TestClient, state: &Cookie<'_>, extra: &str) -> axum_test::TestResponse {
+async fn callback(client: &common::TestClient, state: &Cookie<'_>, extra: &str) -> common::TestResponse {
     client
         .get_with_headers(
             &format!("/liwan/api/dashboard/auth/external/callback?code=abc&state={}{extra}", state.value()),
@@ -98,7 +99,7 @@ async fn sso_signs_in_under_a_sub_path() -> Result<()> {
     client
         .get("/liwan/api/dashboard/auth/external/start?provider=company&returnTo=%2Fsettings")
         .await
-        .assert_status_bad_request();
+        .assert_status(StatusCode::BAD_REQUEST);
     Ok(())
 }
 

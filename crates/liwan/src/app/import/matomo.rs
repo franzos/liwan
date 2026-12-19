@@ -2,7 +2,7 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Datelike, NaiveDate, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 use matomo::{ActionDetail, ApiErrorKind, Auth, DateRange, Limit, MatomoClient, Params, Period, Visit};
 use reqwest::StatusCode;
 use url::Url;
@@ -59,22 +59,22 @@ fn backoff_delay(attempt: u32, base: Duration, cap: Duration) -> Duration {
 pub async fn fetch_page(
     client: &MatomoClient,
     id_site: u64,
-    (lo, hi): (DateTime<Utc>, DateTime<Utc>),
+    (lo, hi): (Timestamp, Timestamp),
     page_size: NonZeroU32,
     offset: u32,
     policy: RetryPolicy,
 ) -> Result<Vec<Visit>> {
     let id_site = u32::try_from(id_site).with_context(|| format!("site id {id_site} out of range"))?;
     // the ±1 day absorbs site-local-vs-UTC skew; minTimestamp and the mapping's window filter do the exact cut
-    let from = ymd((lo - TimeDelta::days(1)).date_naive());
-    let to = ymd((hi + TimeDelta::days(1)).date_naive());
+    let from = ymd(lo - SignedDuration::from_hours(24));
+    let to = ymd(hi + SignedDuration::from_hours(24));
 
     let params = Params::new()
         .id_site(id_site)
         .period(Period::Range(DateRange::ymd(from, to)))
         .limit(Limit::Count(page_size))
         .offset(offset)
-        .set("minTimestamp", lo.timestamp().to_string());
+        .set("minTimestamp", lo.as_second().to_string());
 
     let mut attempt = 0u32;
     loop {
@@ -99,7 +99,8 @@ pub async fn fetch_page(
     }
 }
 
-fn ymd(date: NaiveDate) -> (u16, u8, u8) {
+fn ymd(timestamp: Timestamp) -> (u16, u8, u8) {
+    let date = timestamp.to_zoned_datetime(TimeZone::UTC).date();
     (date.year() as u16, date.month() as u8, date.day() as u8)
 }
 
@@ -108,7 +109,7 @@ pub fn map_visit(
     visit: &Visit,
     entity_id: &str,
     settings: &ResolvedCollectionSettings,
-    (lo, hi): (DateTime<Utc>, DateTime<Utc>),
+    (lo, hi): (Timestamp, Timestamp),
     drop_local_urls: bool,
     stats: &mut ImportStats,
 ) -> Vec<Event> {
@@ -160,7 +161,7 @@ pub fn map_visit(
             stats.skipped_malformed += 1;
             continue;
         };
-        let Some(created_at) = DateTime::from_timestamp(timestamp, 0) else {
+        let Ok(created_at) = Timestamp::from_second(timestamp) else {
             stats.skipped_malformed += 1;
             continue;
         };
@@ -255,8 +256,8 @@ mod tests {
     const LO: i64 = 1_714_521_600; // 2024-05-01T00:00:00Z
     const HI: i64 = 1_717_200_000; // 2024-06-01T00:00:00Z
 
-    fn window() -> (DateTime<Utc>, DateTime<Utc>) {
-        (DateTime::from_timestamp(LO, 0).unwrap(), DateTime::from_timestamp(HI, 0).unwrap())
+    fn window() -> (Timestamp, Timestamp) {
+        (Timestamp::from_second(LO).unwrap(), Timestamp::from_second(HI).unwrap())
     }
 
     fn settings() -> ResolvedCollectionSettings {
@@ -317,8 +318,8 @@ mod tests {
     #[test]
     fn uses_per_action_timestamps_not_server_timestamp() {
         let (events, _) = map_first(&settings());
-        assert_eq!(events[0].created_at.timestamp(), 1_715_000_000);
-        assert!(events.iter().all(|event| event.created_at.timestamp() != 1_714_999_999));
+        assert_eq!(events[0].created_at.as_second(), 1_715_000_000);
+        assert!(events.iter().all(|event| event.created_at.as_second() != 1_714_999_999));
     }
 
     #[test]
@@ -353,7 +354,7 @@ mod tests {
     #[test]
     fn window_filter_is_half_open() {
         let (events, stats) = map_first(&settings());
-        let timestamps: Vec<i64> = events.iter().map(|event| event.created_at.timestamp()).collect();
+        let timestamps: Vec<i64> = events.iter().map(|event| event.created_at.as_second()).collect();
         assert_eq!(timestamps, vec![1_715_000_000, HI]);
         assert_eq!(stats.visits_fetched, 1);
         assert_eq!(stats.actions_seen, 5);

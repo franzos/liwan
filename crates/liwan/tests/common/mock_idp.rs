@@ -80,7 +80,7 @@ impl MockIdp {
     /// Mints a back-channel logout token signed with the key in the JWKS.
     /// A `null` in `overrides` removes that claim.
     pub fn logout_token(&self, overrides: Value) -> String {
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let mut claims = json!({
             "iss": self.issuer,
             "aud": TEST_CLIENT_ID,
@@ -136,7 +136,7 @@ async fn jwks() -> Json<Value> {
 }
 
 async fn token(State(idp): State<MockIdp>) -> Json<Value> {
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let mut claims = json!({
         "iss": idp.issuer,
         "aud": TEST_CLIENT_ID,
@@ -211,15 +211,15 @@ pub fn provider(issuer: &str) -> ProviderConfig {
     }
 }
 
-pub fn state_cookie(response: &axum_test::TestResponse) -> Option<String> {
+pub fn state_cookie(response: &super::TestResponse) -> Option<String> {
     super::cookies(response).into_iter().find(|cookie| cookie.name() == STATE_COOKIE).map(|c| c.value().to_string())
 }
 
-pub fn location(response: &axum_test::TestResponse) -> String {
+pub fn location(response: &super::TestResponse) -> String {
     response.headers().get("location").and_then(|value| value.to_str().ok()).unwrap_or_default().to_string()
 }
 
-pub fn session_cookie(response: &axum_test::TestResponse) -> Option<String> {
+pub fn session_cookie(response: &super::TestResponse) -> Option<String> {
     super::cookies(response)
         .into_iter()
         .find(|cookie| cookie.name() == "liwan-session" && !cookie.value().is_empty())
@@ -227,12 +227,12 @@ pub fn session_cookie(response: &axum_test::TestResponse) -> Option<String> {
 }
 
 /// The cookie header a browser would send after this sign-in response.
-pub fn session_headers(response: &axum_test::TestResponse) -> Vec<(String, String)> {
+pub fn session_headers(response: &super::TestResponse) -> Vec<(String, String)> {
     let cookies: Vec<_> = super::cookies(response)
         .into_iter()
-        .filter(|cookie| matches!(cookie.name(), "liwan-session" | "liwan-username") && !cookie.value().is_empty())
+        .filter(|cookie| matches!(cookie.name(), "liwan-session" | "liwan-profile") && !cookie.value().is_empty())
         .collect();
-    assert_eq!(cookies.len(), 2, "a sign-in sets the session and username cookies");
+    assert_eq!(cookies.len(), 2, "a sign-in sets the session and profile cookies");
     vec![("cookie".to_string(), super::cookie_header(&cookies))]
 }
 
@@ -244,7 +244,7 @@ pub async fn run_flow(
     client: &TestClient,
     provider_name: &str,
     return_to: &str,
-) -> axum_test::TestResponse {
+) -> super::TestResponse {
     let query = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("provider", provider_name)
         .append_pair("returnTo", return_to)

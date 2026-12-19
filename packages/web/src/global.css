@@ -11,6 +11,7 @@
     font-size: clamp(100%, calc(0.875rem + 0.35vw), 125%);
     font-variant-numeric: tabular-nums;
     line-height: 1.35;
+    scrollbar-gutter: stable both-edges;
   }
 
   body {
@@ -99,4 +100,20 @@
   outline: none;
   border-color: var(--focus);
   box-shadow: var(--field-focus-ring);
+}
+
+/* Show the old snapshot until React replaces the fallback or the wait expires. */
+html:has(main [data-page-fallback], main .settings:not([data-role]))::view-transition-old(*) {
+  animation: hold-page 350ms;
+}
+
+html:has(main [data-page-fallback], main .settings:not([data-role]))::view-transition-new(*) {
+  opacity: 0;
+}
+
+@keyframes hold-page {
+  from,
+  to {
+    opacity: 1;
+  }
 }

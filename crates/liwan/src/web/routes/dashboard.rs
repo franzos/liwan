@@ -6,11 +6,14 @@ use crate::web::RouterState;
 use crate::web::session::MaybeAuth;
 use crate::web::webext::{ApiResult, AxumErrExt, http_bail};
 
-use aide::axum::{ApiRouter, routing::*};
+use aide::{
+    UseApi,
+    axum::{ApiRouter, IntoApiResponse, routing::*},
+};
 use axum::Json;
-use axum::extract::{Path, State};
-use chrono::{DateTime, Utc};
+use axum::extract::{Path, Query, State};
 use http::StatusCode;
+use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -40,7 +43,9 @@ where
     T: Send + 'static,
     F: FnOnce(&DuckDBConn) -> anyhow::Result<T> + Send + 'static,
 {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(app.config.limits.report_timeout_seconds);
+    let deadline = tokio::time::Instant::now()
+        .checked_add(Duration::from_secs(app.config.limits.report_timeout_seconds))
+        .http_err("Configured report timeout is too large", StatusCode::INTERNAL_SERVER_ERROR)?;
     let permit = tokio::time::timeout_at(deadline, app.report_permits.clone().acquire_owned())
         .await
         .http_err("Timed out waiting to run report", StatusCode::SERVICE_UNAVAILABLE)?
@@ -84,26 +89,48 @@ pub fn router() -> ApiRouter<RouterState> {
         .api_route("/project/{project_id}/earliest", get(project_earliest_handler))
         .api_route("/project/{project_id}/graph", post(project_graph_handler))
         .api_route("/project/{project_id}/stats", post(project_stats_handler))
+        .api_route("/project/{project_id}/current-visitors", get(project_current_visitors_handler))
         .api_route("/project/{project_id}/dimension", post(project_detailed_handler))
         .api_route("/project/{project_id}/custom-events", post(project_custom_events_handler))
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone)]
 struct GraphResponse {
-    data: reports::ReportGraph,
+    /// Reports in the same order as the requested ranges.
+    reports: Vec<reports::ReportGraph>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone)]
 struct StatsRequest {
-    range: DateRange,
+    /// Date ranges to report, in response order. Limits apply to each range.
+    #[schemars(length(min = 1, max = 4))]
+    ranges: Vec<DateRange>,
     filters: Vec<DimensionFilter>,
     event: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
 struct CustomEventsRequest {
-    range: DateRange,
+    /// Date ranges to report, in response order. Top events are selected per range.
+    #[schemars(length(min = 1, max = 4))]
+    ranges: Vec<DateRange>,
     filters: Vec<DimensionFilter>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct CustomEventsResponse {
+    /// Reports in range order, each containing the events selected by any range.
+    reports: Vec<reports::CustomEventsReport>,
+}
+
+fn validate_ranges(app: &RouterState, ranges: &[DateRange], filters: &[DimensionFilter]) -> ApiResult<()> {
+    if ranges.is_empty() || ranges.len() > 4 {
+        http_bail!(StatusCode::BAD_REQUEST, "Reports require between 1 and 4 ranges")
+    }
+    for range in ranges {
+        reports::validate_request(range, filters, &app.config.limits).http_status(StatusCode::BAD_REQUEST)?;
+    }
+    Ok(())
 }
 
 async fn project_custom_events_handler(
@@ -111,27 +138,29 @@ async fn project_custom_events_handler(
     Path(project_id): Path<String>,
     MaybeAuth(user): MaybeAuth,
     Json(req): Json<CustomEventsRequest>,
-) -> ApiResult<Json<reports::CustomEventsReport>> {
+) -> ApiResult<Json<CustomEventsResponse>> {
     let (entities, display) = report_project(&app, project_id, user).await?;
     if display.custom_events_display() == DisplayOverride::Hide {
         http_bail!(StatusCode::BAD_REQUEST, "Custom events are hidden for this project")
     }
-    reports::validate_request(&req.range, &req.filters, &app.config.limits).http_status(StatusCode::BAD_REQUEST)?;
+    validate_ranges(&app, &req.ranges, &req.filters)?;
     reports::validate_entity_filters(&req.filters, &entities).http_status(StatusCode::BAD_REQUEST)?;
     if req.filters.iter().any(DimensionFilter::is_session_page_filter) {
         http_bail!(StatusCode::BAD_REQUEST, "Entry and exit page filters are not supported for custom events")
     }
     let limit = app.config.limits.report_max_dimension_results;
-    let report =
-        run_report(&app, move |conn| reports::custom_events_report(conn, &entities, &req.range, &req.filters, limit))
+    let reports =
+        run_report(&app, move |conn| reports::custom_events_report(conn, &entities, &req.ranges, &req.filters, limit))
             .await?;
-    Ok(Json(report))
+    Ok(Json(CustomEventsResponse { reports }))
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone)]
 #[serde(rename_all = "camelCase")]
 struct GraphRequest {
-    range: DateRange,
+    /// Date ranges to report, in response order. Limits apply to each range.
+    #[schemars(length(min = 1, max = 4))]
+    ranges: Vec<DateRange>,
     filters: Vec<DimensionFilter>,
     interval: GraphInterval,
     timezone: Option<String>,
@@ -139,18 +168,31 @@ struct GraphRequest {
     event: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, JsonSchema, Clone)]
-#[serde(rename_all = "camelCase")]
+#[derive(Serialize, JsonSchema)]
 struct StatsResponse {
-    current_visitors: u64,
-    stats: ReportStats,
-    stats_prev: ReportStats,
+    /// Reports in the same order as the requested ranges.
+    reports: Vec<ReportStats>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct CurrentVisitors {
+    count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pages: Option<Vec<reports::CurrentVisitorPage>>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct CurrentVisitorsQuery {
+    /// Include the page breakdown as well as the count.
+    pages: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone)]
 #[serde(rename_all = "camelCase")]
 struct DimensionRequest {
-    range: DateRange,
+    /// Date ranges to report, in response order. Top dimensions are selected per range.
+    #[schemars(length(min = 1, max = 4))]
+    ranges: Vec<DateRange>,
     filters: Vec<DimensionFilter>,
     metric: Metric,
     dimension: Dimension,
@@ -184,21 +226,24 @@ fn report_event(
 #[derive(Serialize, Deserialize, JsonSchema, Clone)]
 #[serde(rename_all = "camelCase")]
 struct DimensionResponse {
-    data: Vec<DimensionTableRow>,
+    /// Reports in range order, each containing the dimensions selected by any range.
+    reports: Vec<Vec<DimensionTableRow>>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone)]
 #[serde(rename_all = "camelCase")]
 struct DimensionTableRow {
     dimension_value: String,
-    value: f64,
+    /// Metric value, or null when there is no data or not enough samples for a session metric.
+    value: Option<f64>,
     display_name: Option<String>,
     icon: Option<String>,
 }
 
 #[derive(Serialize, JsonSchema)]
 struct EarliestResponse {
-    earliest: Option<DateTime<Utc>>,
+    #[schemars(with = "Option<crate::utils::timestamp::TimestampSchema>")]
+    earliest: Option<Timestamp>,
 }
 
 async fn project_earliest_handler(
@@ -220,7 +265,7 @@ async fn project_graph_handler(
 ) -> ApiResult<Json<GraphResponse>> {
     let (entities, display) = report_project(&app, project_id, user).await?;
 
-    reports::validate_request(&req.range, &req.filters, &app.config.limits).http_status(StatusCode::BAD_REQUEST)?;
+    validate_ranges(&app, &req.ranges, &req.filters)?;
     reports::validate_entity_filters(&req.filters, &entities).http_status(StatusCode::BAD_REQUEST)?;
     let collection = app.settings.resolved_for_entities(&entities);
     let event = report_event(req.event.as_deref(), &req.filters, Some(req.metric), display.custom_events_display())?;
@@ -229,20 +274,26 @@ async fn project_graph_handler(
         http_bail!(StatusCode::BAD_REQUEST, "Metric is hidden for this project")
     }
 
-    let buckets = reports::build_graph_buckets(
-        &req.range,
-        req.interval,
-        req.timezone.as_deref(),
-        app.config.limits.report_max_datapoints,
-    )
-    .http_status(StatusCode::BAD_REQUEST)?;
+    let buckets = req
+        .ranges
+        .iter()
+        .map(|range| {
+            reports::build_graph_buckets(
+                range,
+                req.interval,
+                req.timezone.as_deref(),
+                app.config.limits.report_max_datapoints,
+            )
+        })
+        .collect::<anyhow::Result<Vec<_>>>()
+        .http_status(StatusCode::BAD_REQUEST)?;
 
-    let report = run_report(&app, move |conn| {
-        reports::overall_report(conn, &entities, &event, &req.range, &buckets, &req.filters, &req.metric)
+    let reports = run_report(&app, move |conn| {
+        reports::overall_report(conn, &entities, &event, &req.ranges, &buckets, &req.filters, &req.metric)
     })
     .await?;
 
-    Ok(Json(GraphResponse { data: report }))
+    Ok(Json(GraphResponse { reports }))
 }
 
 async fn project_stats_handler(
@@ -252,45 +303,47 @@ async fn project_stats_handler(
     Json(req): Json<StatsRequest>,
 ) -> ApiResult<Json<StatsResponse>> {
     let (entities, display) = report_project(&app, project_id, user).await?;
-    reports::validate_request(&req.range, &req.filters, &app.config.limits).http_status(StatusCode::BAD_REQUEST)?;
+    validate_ranges(&app, &req.ranges, &req.filters)?;
     reports::validate_entity_filters(&req.filters, &entities).http_status(StatusCode::BAD_REQUEST)?;
     let event = report_event(req.event.as_deref(), &req.filters, None, display.custom_events_display())?;
-
-    let (entities2, entities3) = (entities.clone(), entities.clone());
     let collection = app.settings.resolved_for_entities(&entities);
-
-    let req2 = req.clone();
-    let event_prev = event.clone();
-    let previous_range = req.range.prev().http_status(StatusCode::BAD_REQUEST)?;
     let limits = app.config.limits.clone();
-    let previous_limits = limits.clone();
 
-    let (mut stats, mut stats_prev) = tokio::try_join!(
-        run_report(&app, move |conn| reports::overall_stats(
-            conn,
-            &entities,
-            &event,
-            &req.range,
-            &req.filters,
-            &limits
-        )),
-        run_report(&app, move |conn| {
-            reports::overall_stats(conn, &entities2, &event_prev, &previous_range, &req2.filters, &previous_limits)
-        }),
-    )?;
+    let response = run_report(&app, move |conn| {
+        let mut reports = reports::overall_stats(conn, &entities, &event, &req.ranges, &req.filters, &limits)?;
+        for stats in &mut reports {
+            if display.is_metric_hidden(&collection, Metric::BounceRate) {
+                stats.bounce_rate = None;
+            }
+            if display.is_metric_hidden(&collection, Metric::AvgTimeOnSite) {
+                stats.avg_time_on_site = None;
+            }
+        }
+        Ok(StatsResponse { reports })
+    })
+    .await?;
+    Ok(Json(response))
+}
 
-    if display.is_metric_hidden(&collection, Metric::BounceRate) {
-        stats.bounce_rate = None;
-        stats_prev.bounce_rate = None;
-    }
-    if display.is_metric_hidden(&collection, Metric::AvgTimeOnSite) {
-        stats.avg_time_on_site = None;
-        stats_prev.avg_time_on_site = None;
-    }
-
-    let online = run_report(&app, move |conn| reports::online_users(conn, &entities3)).await?;
-
-    Ok(Json(StatsResponse { current_visitors: online, stats, stats_prev }))
+async fn project_current_visitors_handler(
+    app: State<RouterState>,
+    Path(project_id): Path<String>,
+    MaybeAuth(user): MaybeAuth,
+    Query(query): Query<CurrentVisitorsQuery>,
+) -> ApiResult<UseApi<impl IntoApiResponse, Json<CurrentVisitors>>> {
+    let (entities, display) = report_project(&app, project_id, user).await?;
+    let include_pages =
+        query.pages.unwrap_or(false) && !display.is_dimension_hidden(&[], Default::default(), Dimension::Url);
+    let response = run_report(&app, move |conn| {
+        if !include_pages {
+            return Ok(CurrentVisitors { count: reports::online_users(conn, &entities)?, pages: None });
+        }
+        let pages = reports::online_users_by_page(conn, &entities)?;
+        let count = pages.iter().map(|page| page.visitors).sum();
+        Ok(CurrentVisitors { count, pages: Some(pages) })
+    })
+    .await?;
+    Ok(([(http::header::CACHE_CONTROL, "private, no-store")], Json(response)).into())
 }
 
 async fn project_detailed_handler(
@@ -300,7 +353,7 @@ async fn project_detailed_handler(
     Json(req): Json<DimensionRequest>,
 ) -> ApiResult<Json<DimensionResponse>> {
     let (entities, display) = report_project(&app, project_id, user).await?;
-    reports::validate_request(&req.range, &req.filters, &app.config.limits).http_status(StatusCode::BAD_REQUEST)?;
+    validate_ranges(&app, &req.ranges, &req.filters)?;
     reports::validate_entity_filters(&req.filters, &entities).http_status(StatusCode::BAD_REQUEST)?;
     let collection = app.settings.resolved_for_entities(&entities);
     let event = report_event(req.event.as_deref(), &req.filters, Some(req.metric), display.custom_events_display())?;
@@ -333,63 +386,57 @@ async fn project_detailed_handler(
         Metric::AvgTimeOnSite => app.config.limits.report_min_avg_time_on_site_samples,
         _ => 0,
     };
-    let stats = run_report(&app, move |conn| {
-        reports::dimension_report(
+    let reports = run_report(&app, move |conn| {
+        let tables = reports::dimension_report(
             conn,
             &entities,
             &event,
-            &req.range,
+            &req.ranges,
             &req.dimension,
             req.property_key.as_deref(),
             &req.filters,
             &req.metric,
             max_results,
             min_samples,
-        )
-    })
-    .await?;
-
-    let mut data = Vec::new();
-    for (key, value) in stats {
-        match req.dimension {
-            Dimension::Referrer => {
-                let display_name = crate::utils::referrer::get_referer_name(&key);
-                let icon = if let Some(referrer) = &display_name {
-                    crate::utils::referrer::get_referer_icon(referrer)
-                } else {
-                    None
+        )?;
+        let mut reports = Vec::with_capacity(tables.len());
+        for stats in tables {
+            let mut data = Vec::with_capacity(stats.len());
+            for (key, value) in stats {
+                let (display_name, icon) = match req.dimension {
+                    Dimension::Referrer => {
+                        let display_name = crate::utils::referrer::get_referer_name(&key);
+                        let icon = display_name.as_deref().and_then(crate::utils::referrer::get_referer_icon);
+                        (display_name, icon)
+                    }
+                    Dimension::Browser => {
+                        let display_name = match key.as_str() {
+                            "Edge" => Some("Microsoft Edge".to_string()),
+                            _ => None,
+                        };
+                        (display_name, None)
+                    }
+                    Dimension::Country => (crate::utils::geo::get_country_name(&key), None),
+                    Dimension::City => {
+                        let (country, city) = key
+                            .split_at_checked(2)
+                            .map_or((None, None), |(a, b)| (Some(a.to_string()), Some(b.to_string())));
+                        (city.filter(|city| !city.is_empty()), country)
+                    }
+                    Dimension::ScreenWidth | Dimension::Orientation => {
+                        let display_name =
+                            key.chars().next().map(|c| c.to_uppercase().collect::<String>() + &key[c.len_utf8()..]);
+                        (display_name, None)
+                    }
+                    _ => (None, None),
                 };
                 data.push(DimensionTableRow { dimension_value: key, value, display_name, icon });
             }
-            Dimension::Browser => {
-                let display_name = match key.as_str() {
-                    "Edge" => Some("Microsoft Edge".to_string()),
-                    _ => None,
-                };
-                data.push(DimensionTableRow { dimension_value: key, value, display_name, icon: None });
-            }
-            Dimension::Country => {
-                let display_name = crate::utils::geo::get_country_name(&key);
-                data.push(DimensionTableRow { dimension_value: key, value, display_name, icon: None });
-            }
-            Dimension::City => {
-                let (country, city) = key
-                    .clone()
-                    .split_at_checked(2)
-                    .map_or((None, None), |(a, b)| (Some(a.to_string()), Some(b.to_string())));
-                let city = city.filter(|city| !city.is_empty());
-                data.push(DimensionTableRow { dimension_value: key, value, display_name: city, icon: country });
-            }
-            Dimension::ScreenWidth | Dimension::Orientation => {
-                let display_name =
-                    key.chars().next().map(|c| c.to_uppercase().collect::<String>() + &key[c.len_utf8()..]);
-                data.push(DimensionTableRow { dimension_value: key, value, display_name, icon: None });
-            }
-            _ => {
-                data.push(DimensionTableRow { dimension_value: key, value, display_name: None, icon: None });
-            }
-        }
-    }
 
-    Ok(Json(DimensionResponse { data }))
+            reports.push(data);
+        }
+        Ok(reports)
+    })
+    .await?;
+    Ok(Json(DimensionResponse { reports }))
 }

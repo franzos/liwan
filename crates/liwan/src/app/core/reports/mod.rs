@@ -8,10 +8,10 @@ pub use custom_events::{CustomEventsReport, custom_events_report};
 pub use dimension::dimension_report;
 pub use graph::{build_graph_buckets, overall_report};
 pub use shared::validate_entity_filters;
-pub use stats::{earliest_timestamp, online_users, overall_stats};
+pub use stats::{CurrentVisitorPage, earliest_timestamp, online_users, online_users_by_page, overall_stats};
 
-use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Duration, Utc};
+use anyhow::{Result, bail};
+use jiff::{SignedDuration, Timestamp};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -26,7 +26,7 @@ pub fn validate_request(range: &DateRange, filters: &[DimensionFilter], limits: 
     if range.start >= range.end {
         bail!("Report range must end after it starts");
     }
-    if range.duration() > Duration::days(limits.report_max_range_days) {
+    if range.duration() > SignedDuration::from_secs(limits.report_max_range_days.saturating_mul(86_400)) {
         bail!("Report range cannot exceed {} days", limits.report_max_range_days);
     }
     if filters.len() > limits.report_max_filters {
@@ -65,31 +65,31 @@ pub fn validate_property_key(key: &str) -> Result<()> {
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, Hash, PartialEq, Eq)]
 pub struct DateRange {
     /// Start of the report range
-    pub start: DateTime<Utc>,
+    #[schemars(with = "crate::utils::timestamp::TimestampSchema")]
+    pub start: Timestamp,
     /// End of the report range
-    pub end: DateTime<Utc>,
+    #[schemars(with = "crate::utils::timestamp::TimestampSchema")]
+    pub end: Timestamp,
 }
 
 /// Widest span a dashboard query may cover. A ceiling on the arithmetic, not a
 /// product limit; no instance holds twenty years of history.
-const MAX_RANGE: chrono::Duration = chrono::Duration::days(20 * 366);
+const MAX_RANGE: SignedDuration = SignedDuration::from_hours(20 * 366 * 24);
 
 /// How far past now a range may end, to leave room for client clock skew and
 /// timezone-shifted "today".
-const MAX_RANGE_END_AHEAD: chrono::Duration = chrono::Duration::days(366);
+const MAX_RANGE_END_AHEAD: SignedDuration = SignedDuration::from_hours(366 * 24);
 
 impl DateRange {
-    /// Reject a range no dashboard would ask for. chrono deserializes extended
-    /// years (-262143 to +262142), which overflow the date arithmetic below and
-    /// let an unauthenticated request take the process down.
+    /// Reject a range no dashboard would ask for, before it reaches the date arithmetic.
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.start >= self.end {
             return Err("range start must be before its end");
         }
-        if self.start.timestamp() < 0 {
+        if self.start < Timestamp::UNIX_EPOCH {
             return Err("range start must be at or after 1970-01-01T00:00:00Z");
         }
-        if self.end > Utc::now() + MAX_RANGE_END_AHEAD {
+        if self.end > Timestamp::now() + MAX_RANGE_END_AHEAD {
             return Err("range end must be within a year of now");
         }
         if self.duration() > MAX_RANGE {
@@ -98,16 +98,9 @@ impl DateRange {
         Ok(())
     }
 
-    /// Return the immediately preceding range with the same duration
-    pub fn prev(&self) -> Result<Self> {
-        let duration = self.end - self.start;
-        let start = self.start.checked_sub_signed(duration).context("Previous report range is out of bounds")?;
-        Ok(Self { start, end: self.start })
-    }
-
     /// Return the range duration
-    pub fn duration(&self) -> chrono::Duration {
-        self.end - self.start
+    pub fn duration(&self) -> SignedDuration {
+        self.end.duration_since(self.start)
     }
 }
 
@@ -267,7 +260,8 @@ impl Dimension {
 #[serde(rename_all = "camelCase")]
 pub struct ReportGraphPoint {
     /// Start timestamp of the graph bucket
-    pub bin_start: DateTime<Utc>,
+    #[schemars(with = "crate::utils::timestamp::TimestampSchema")]
+    pub bin_start: Timestamp,
     /// Metric value for the graph bucket
     pub value: f64,
 }
@@ -275,8 +269,8 @@ pub struct ReportGraphPoint {
 /// Graph report points ordered by bucket start
 pub type ReportGraph = Vec<ReportGraphPoint>;
 
-/// Dimension table values mapped to their metric value
-pub type ReportTable = BTreeMap<String, f64>;
+/// Dimension values mapped to their metric value, or `None` for missing data or insufficient samples.
+pub type ReportTable = BTreeMap<String, Option<f64>>;
 
 /// Overall metric summary for a report range
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, Default)]
@@ -327,15 +321,15 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_extended_year_start() {
-        let start: DateTime<Utc> = "-262143-01-01T00:00:00Z".parse().expect("extended years parse");
-        assert!(DateRange { start, end: "2024-01-01T00:00:00Z".parse().unwrap() }.validate().is_err());
+    fn validate_rejects_start_before_1970() {
+        assert!(range("1969-12-31T23:59:59Z", "1970-01-02T00:00:00Z").validate().is_err());
+        range("1970-01-01T00:00:00Z", "1970-01-02T00:00:00Z").validate().expect("the epoch is a valid start");
     }
 
     #[test]
     fn validate_rejects_far_future_end() {
-        let end = Utc::now() + chrono::Duration::days(400);
-        assert!(DateRange { start: Utc::now(), end }.validate().is_err());
+        let end = Timestamp::now() + SignedDuration::from_hours(24 * 400);
+        assert!(DateRange { start: Timestamp::now(), end }.validate().is_err());
     }
 
     #[test]
@@ -345,20 +339,14 @@ mod tests {
 
     #[test]
     fn validate_accepts_a_normal_range() {
-        let end = Utc::now();
-        let start = end - chrono::Duration::days(30);
+        let end = Timestamp::now();
+        let start = end - SignedDuration::from_hours(24 * 30);
         DateRange { start, end }.validate().expect("a 30-day range up to now is valid");
     }
 
-    #[test]
-    fn prev_returns_the_preceding_equal_length_range() {
-        let prev = range("2024-01-08T00:00:00Z", "2024-01-15T00:00:00Z").prev().expect("prev is representable");
-        assert_eq!(prev, range("2024-01-01T00:00:00Z", "2024-01-08T00:00:00Z"));
-    }
-
     fn range_days(days: i64) -> DateRange {
-        let start = DateTime::from_timestamp(0, 0).unwrap();
-        DateRange { start, end: start + Duration::days(days) }
+        let start = Timestamp::UNIX_EPOCH;
+        DateRange { start, end: start + SignedDuration::from_hours(24 * days) }
     }
 
     fn filter(value: Option<String>) -> DimensionFilter {

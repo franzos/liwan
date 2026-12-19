@@ -15,8 +15,6 @@ import {
 	startOfYear,
 } from "date-fns";
 
-import type { Metric } from "./constants";
-
 type ClassName = string | undefined | null | false;
 
 export const capitalizeAll = (str: string) => str.replace(/(?:^|\s)\S/g, (a) => a.toUpperCase());
@@ -27,60 +25,22 @@ export const cls = (class1: ClassName | ClassName[], ...classes: (ClassName | Cl
 		.filter((cls): cls is string => typeof cls === "string" && cls.length > 0)
 		.join(" ");
 
-// get the username cookie or undefined if not set
-export const getUsername = () =>
-	typeof document !== "undefined" ? document.cookie.match(/liwan-username=(.*?)(;|$)/)?.[1] : undefined;
-
-export const formatMetricValEvenly = (value: number, metric: Metric, biggest: number) => {
-	if (metric === "bounce_rate") return `${(Math.floor(value * 1000) / 10).toFixed(1)}%`;
-	if (metric === "avg_time_on_site") return formatDuration(value);
-	if (value === 0) return "0";
-
-	if (biggest > 999999) {
-		return `${(value / 1000000).toFixed(1).replace(/\.0$/, "")}M`;
+export const getPublicProfile = (): { username: string; displayName?: string } | undefined => {
+	if (typeof document === "undefined") return;
+	const profile = document.cookie.match(/(?:^|;\s*)liwan-profile=([^;]*)/)?.[1];
+	if (profile) {
+		try {
+			const { username, displayName } = JSON.parse(decodeURIComponent(profile));
+			if (typeof username === "string" && username && typeof displayName === "string") {
+				return { username, displayName };
+			}
+		} catch {
+			// Ignore malformed profile cookies.
+		}
 	}
-
-	if (biggest > 999) {
-		return `${(value / 1000).toFixed(1).replace(/\.0$/, "")}k`;
-	}
-
-	return value.toFixed(1).replace(/\.0$/, "") || "0";
 };
 
-export const formatMetricVal = (value: number, metric: Metric) => {
-	if (metric === "bounce_rate") return `${(Math.floor(value * 1000) / 10).toFixed(1)}%`;
-	if (metric === "avg_time_on_site") return formatDuration(value);
-
-	if (value > 999999) {
-		return `${(value / 1000000).toFixed(1).replace(/\.0$/, "")}M`;
-	}
-
-	if (value > 999) {
-		return `${(value / 1000).toFixed(1).replace(/\.0$/, "")}k`;
-	}
-
-	return value.toFixed(1).replace(/\.0$/, "") || "0";
-};
-
-export const formatPercent = (value: number) => {
-	if (value === -1) return "∞";
-	if (value >= 10000 || value <= -10000) return `${(value / 100).toFixed(0)}x`;
-	if (value >= 1000 || value <= -1000) return `${value.toFixed(0).replace(/\.0$/, "") || "0"}%`;
-	return `${value.toFixed(1).replace(/\.0$/, "") || "0"}%`;
-};
-
-export const formatDuration = (value: number) => {
-	const totalSeconds = Math.floor(value);
-	const hours = Math.floor(totalSeconds / 3600);
-	const minutes = Math.floor((totalSeconds % 3600) / 60);
-	const remainingSeconds = totalSeconds % 60;
-
-	if (hours > 0) {
-		return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(remainingSeconds).padStart(2, "0")}`;
-	}
-
-	return `${String(minutes).padStart(2, "0")}:${String(remainingSeconds).padStart(2, "0")}`;
-};
+export const getUsername = () => getPublicProfile()?.username;
 
 export const tryParseUrl = (url: string) => {
 	try {
@@ -104,23 +64,8 @@ export const formatPath = (url: string | URL) => {
 	return url.pathname;
 };
 
-export const getHref = (url: string | URL) => {
-	if (typeof url === "string") {
-		if (!url.startsWith("http")) return `https://${url}`;
-		return url;
-	}
-
-	return url.href;
-};
-
-export const countryCodeToFlag = (countryCode: string) => {
-	const code = countryCode.length === 2 ? countryCode : "XX";
-	const codePoints = code
-		.toUpperCase()
-		.split("")
-		.map((char) => 127397 + char.charCodeAt(0));
-	return String.fromCodePoint(...codePoints);
-};
+export const getHref = (url: string | URL) =>
+	typeof url !== "string" && (url.protocol === "https:" || url.protocol === "http:") ? url.href : undefined;
 
 // Case-insensitive fuzzy search. Each space-separated word must appear in order in one of the keys.
 // Substring matches rank first (earlier is better), then the tightest in-order match. Ties keep their order.

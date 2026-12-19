@@ -14,18 +14,18 @@ use axum_extra::extract::{
     CookieJar,
     cookie::{Cookie, SameSite},
 };
-use http::StatusCode;
+use bottlecap_tower::Quota;
+use http::{HeaderMap, StatusCode};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use tower_governor::{GovernorLayer, governor::GovernorConfigBuilder};
 
 use crate::{
     app::{ExternalAuthError, MAX_LOGOUT_BODY, MAX_WEBHOOK_BODY, SET_CONTENT_TYPE},
     config::{Config, ProviderKind},
     web::{
         RouterState,
-        session::issue_external_session,
-        webext::{ApiResult, ClientIpKeyExtractor, http_bail},
+        session::issue_session,
+        webext::{ApiResult, ClientIp, GeoLocationHeaders, client_ip_limiter, http_bail},
     },
 };
 
@@ -52,48 +52,20 @@ fn error_redirect(config: &Config, code: &str) -> String {
 }
 
 pub fn router(config: &Config) -> ApiRouter<RouterState> {
-    let start_limiter = GovernorConfigBuilder::default()
-        .per_second(config.rate_limit.auth_period_seconds)
-        .burst_size(config.rate_limit.auth_burst)
-        .key_extractor(ClientIpKeyExtractor::new(config))
-        .finish()
-        .expect("valid governor config");
-    let callback_limiter = GovernorConfigBuilder::default()
-        .per_second(config.rate_limit.auth_period_seconds)
-        .burst_size(config.rate_limit.auth_burst)
-        .key_extractor(ClientIpKeyExtractor::new(config))
-        .finish()
-        .expect("valid governor config");
+    let auth_quota = Quota::per(Duration::from_secs(config.rate_limit.auth_period_seconds), 1)
+        .with_burst(config.rate_limit.auth_burst);
+    let start_limiter = client_ip_limiter(config, auth_quota);
+    let callback_limiter = client_ip_limiter(config, auth_quota);
     // The two receivers are server to server: one IdP address delivers for
     // everybody, and a mass logout or a bulk deletion is a legitimate burst.
     // They authenticate by signature, so the limit is only there to bound the
     // work an unsigned flood can cause.
-    let webhook_limiter = GovernorConfigBuilder::default()
-        .per_second(1)
-        .burst_size(WEBHOOK_BURST)
-        .key_extractor(ClientIpKeyExtractor::new(config))
-        .finish()
-        .expect("valid governor config");
-    let governors =
-        [start_limiter.limiter().clone(), callback_limiter.limiter().clone(), webhook_limiter.limiter().clone()];
-    tokio::task::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_hours(1));
-        loop {
-            interval.tick().await;
-            for governor in &governors {
-                governor.retain_recent();
-            }
-        }
-    });
+    let webhook_limiter = client_ip_limiter(config, Quota::per(Duration::from_secs(1), 1).with_burst(WEBHOOK_BURST));
 
     ApiRouter::new()
         .api_route("/auth/external", get(metadata))
-        .merge(ApiRouter::new().api_route("/auth/external/start", get(start)).layer(GovernorLayer::new(start_limiter)))
-        .merge(
-            ApiRouter::new()
-                .api_route("/auth/external/callback", get(callback))
-                .layer(GovernorLayer::new(callback_limiter)),
-        )
+        .merge(ApiRouter::new().api_route("/auth/external/start", get(start)).layer(start_limiter))
+        .merge(ApiRouter::new().api_route("/auth/external/callback", get(callback)).layer(callback_limiter))
         .merge(
             ApiRouter::new()
                 .api_route("/auth/external/{provider}/account-deletion", post(account_deletion))
@@ -101,7 +73,7 @@ pub fn router(config: &Config) -> ApiRouter<RouterState> {
                 // Refuse an oversized body before it is buffered rather than
                 // after: these take no authentication at all.
                 .layer(DefaultBodyLimit::max(MAX_WEBHOOK_BODY.max(MAX_LOGOUT_BODY)))
-                .layer(GovernorLayer::new(webhook_limiter)),
+                .layer(webhook_limiter),
         )
 }
 
@@ -195,6 +167,9 @@ async fn start(
 async fn callback(
     app: State<RouterState>,
     cookies: CookieJar,
+    ip: ClientIp,
+    geo_headers: GeoLocationHeaders,
+    headers: HeaderMap,
     Query(query): Query<CallbackQuery>,
 ) -> UseApi<Response, ()> {
     let cookie_state = cookies.get(STATE_COOKIE_NAME).map(|cookie| cookie.value().to_string());
@@ -222,13 +197,17 @@ async fn callback(
     };
 
     let response = match app.external_auth.finish(&cookie_state, code).await {
-        Ok(login) => match issue_external_session(&app, cookies.clone(), &login.username, login.sid.as_deref()).await {
-            Ok(cookies) => (cookies, Redirect::to(&login.return_to)).into_response(),
-            Err(error) => {
-                tracing::error!(%error, "failed to create external authentication session");
-                (cookies, Redirect::to(&error_redirect(&app.config, "unavailable"))).into_response()
+        Ok(login) => {
+            match issue_session(&app, cookies.clone(), &login.username, ip, geo_headers, &headers, login.sid.as_deref())
+                .await
+            {
+                Ok(cookies) => (cookies, Redirect::to(&login.return_to)).into_response(),
+                Err(error) => {
+                    tracing::error!(%error, "failed to create external authentication session");
+                    (cookies, Redirect::to(&error_redirect(&app.config, "unavailable"))).into_response()
+                }
             }
-        },
+        }
         Err(error) => {
             tracing::warn!(%error, "external authentication callback failed");
             (cookies, Redirect::to(&error_redirect(&app.config, error.code()))).into_response()

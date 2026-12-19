@@ -2,6 +2,7 @@ use anyhow::Result;
 use common::mock_idp::{
     MockIdp, location, provider, run_flow, session_cookie, session_headers, spawn_mock_idp, state_cookie,
 };
+use http::StatusCode;
 use liwan::{
     app::{
         Liwan,
@@ -49,7 +50,7 @@ async fn metadata_is_empty_during_onboarding() -> Result<()> {
 
     // Until the first admin exists, SSO would let the IdP claim the instance.
     client.get("/api/dashboard/auth/external").await.assert_json(&json!({ "providers": [] }));
-    client.get("/api/dashboard/auth/external/start?provider=company").await.assert_status_not_found();
+    client.get("/api/dashboard/auth/external/start?provider=company").await.assert_status(StatusCode::NOT_FOUND);
 
     app.users.create("admin", "correct-horse-battery", UserRole::Admin)?;
     app.onboarding.clear();
@@ -66,7 +67,7 @@ async fn metadata_is_empty_without_providers() -> Result<()> {
     let client = common::TestClient::new(app, tx);
 
     client.get("/api/dashboard/auth/external").await.assert_json(&json!({ "providers": [] }));
-    client.get("/api/dashboard/auth/external/start?provider=company").await.assert_status_not_found();
+    client.get("/api/dashboard/auth/external/start?provider=company").await.assert_status(StatusCode::NOT_FOUND);
     Ok(())
 }
 
@@ -84,7 +85,7 @@ async fn start_targets_the_named_provider() -> Result<()> {
     for (name, issuer) in [("company", &first.issuer), ("partner", &second.issuer)] {
         let response =
             client.get(&format!("/api/dashboard/auth/external/start?provider={name}&returnTo=%2Fsettings")).await;
-        response.assert_status_see_other();
+        response.assert_status(StatusCode::SEE_OTHER);
         let target = location(&response);
         assert!(target.starts_with(&format!("{issuer}/authorize")), "{name} went to {target}");
 
@@ -108,8 +109,8 @@ async fn start_targets_the_named_provider() -> Result<()> {
         assert_eq!(cookie.same_site(), Some(cookie::SameSite::Lax));
     }
 
-    client.get("/api/dashboard/auth/external/start?provider=nope").await.assert_status_not_found();
-    client.get("/api/dashboard/auth/external/start").await.assert_status_bad_request();
+    client.get("/api/dashboard/auth/external/start?provider=nope").await.assert_status(StatusCode::NOT_FOUND);
+    client.get("/api/dashboard/auth/external/start").await.assert_status(StatusCode::BAD_REQUEST);
     Ok(())
 }
 
@@ -142,7 +143,7 @@ async fn start_forces_reauthentication_when_session_reuse_is_off() -> Result<()>
     let client = common::TestClient::new(app, tx);
 
     let response = client.get("/api/dashboard/auth/external/start?provider=company").await;
-    response.assert_status_see_other();
+    response.assert_status(StatusCode::SEE_OTHER);
     let query: HashMap<_, _> = url::Url::parse(&location(&response))?.query_pairs().into_owned().collect();
     assert_eq!(query.get("prompt").map(String::as_str), Some("login"));
     Ok(())
@@ -158,7 +159,7 @@ async fn start_rejects_an_off_origin_return_path() -> Result<()> {
     client
         .get("/api/dashboard/auth/external/start?provider=company&returnTo=https%3A%2F%2Fevil.example")
         .await
-        .assert_status_bad_request();
+        .assert_status(StatusCode::BAD_REQUEST);
     Ok(())
 }
 
@@ -174,9 +175,12 @@ async fn start_is_rate_limited() -> Result<()> {
     let client = common::TestClient::new(app, tx);
 
     for _ in 0..2 {
-        client.get("/api/dashboard/auth/external/start?provider=company").await.assert_status_see_other();
+        client.get("/api/dashboard/auth/external/start?provider=company").await.assert_status(StatusCode::SEE_OTHER);
     }
-    client.get("/api/dashboard/auth/external/start?provider=company").await.assert_status_too_many_requests();
+    client
+        .get("/api/dashboard/auth/external/start?provider=company")
+        .await
+        .assert_status(StatusCode::TOO_MANY_REQUESTS);
     Ok(())
 }
 
@@ -313,10 +317,10 @@ async fn an_sso_admin_cannot_set_a_local_password() -> Result<()> {
         .put_with_headers(
             "/api/dashboard/auth/me/password",
             json!({ "password": "a-new-local-password", "currentPassword": "anything" }),
-            vec![("cookie".to_string(), format!("liwan-session={session}; liwan-username=jose-muller"))],
+            vec![("cookie".to_string(), format!("liwan-session={session}"))],
         )
         .await;
-    response.assert_status_conflict();
+    response.assert_status(StatusCode::CONFLICT);
     assert!(!app.users.check_login("jose-muller", "a-new-local-password")?);
 
     // Nor can another admin set one for it.
@@ -329,7 +333,7 @@ async fn an_sso_admin_cannot_set_a_local_password() -> Result<()> {
             vec![("cookie".to_string(), common::cookie_header(&cookies))],
         )
         .await;
-    response.assert_status_conflict();
+    response.assert_status(StatusCode::CONFLICT);
     assert!(!app.users.check_login("jose-muller", "a-new-local-password")?);
     Ok(())
 }
@@ -461,7 +465,7 @@ fn teams_of(app: &Liwan, username: &str) -> Vec<String> {
     teams
 }
 
-async fn me(client: &common::TestClient, headers: &[(String, String)]) -> axum_test::TestResponse {
+async fn me(client: &common::TestClient, headers: &[(String, String)]) -> common::TestResponse {
     client.get_with_headers("/api/dashboard/auth/me", headers.to_vec()).await
 }
 
@@ -704,7 +708,7 @@ async fn a_rejected_login_ends_sessions_and_teams() -> Result<()> {
     run_flow(&app, &idp, &client, "company", "/")
         .await
         .assert_header("location", "/login?externalAuthError=access_denied");
-    me(&client, &first).await.assert_status_unauthorized();
+    me(&client, &first).await.assert_status(StatusCode::UNAUTHORIZED);
     assert!(teams_of(&app, "jose-muller").is_empty());
     Ok(())
 }
@@ -737,7 +741,7 @@ async fn an_incomplete_group_list_rejects_without_revoking() -> Result<()> {
 
 // -- back-channel logout ------------------------------------------------------
 
-async fn post_logout_token(client: &common::TestClient, provider: &str, token: &str) -> axum_test::TestResponse {
+async fn post_logout_token(client: &common::TestClient, provider: &str, token: &str) -> common::TestResponse {
     let body = url::form_urlencoded::Serializer::new(String::new()).append_pair("logout_token", token).finish();
     client.post_form(&format!("/api/dashboard/auth/external/{provider}/backchannel-logout"), &body).await
 }
@@ -761,7 +765,7 @@ async fn logout_with_a_sid_ends_that_device_only() -> Result<()> {
     let (laptop, phone) = two_sessions(&app, &idp, &client).await;
 
     let token = idp.logout_token(json!({ "sid": "idp-session-1" }));
-    post_logout_token(&client, "company", &token).await.assert_status_ok();
+    post_logout_token(&client, "company", &token).await.assert_status(StatusCode::OK);
 
     assert!(!signed_in(&app, &laptop), "the device the IdP signed out is gone");
     assert!(signed_in(&app, &phone), "the other device is untouched");
@@ -777,7 +781,7 @@ async fn logout_with_only_a_sub_ends_every_session() -> Result<()> {
     let (laptop, phone) = two_sessions(&app, &idp, &client).await;
 
     let token = idp.logout_token(json!({ "sub": "sub-abc" }));
-    post_logout_token(&client, "company", &token).await.assert_status_ok();
+    post_logout_token(&client, "company", &token).await.assert_status(StatusCode::OK);
 
     assert!(!signed_in(&app, &laptop));
     assert!(!signed_in(&app, &phone));
@@ -792,7 +796,7 @@ async fn a_logout_token_that_does_not_verify_changes_nothing() -> Result<()> {
     let client = common::TestClient::new(app.clone(), tx);
     let (laptop, phone) = two_sessions(&app, &idp, &client).await;
 
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let cases: Vec<(&str, String)> = vec![
         ("wrong issuer", idp.logout_token(json!({ "sid": "idp-session-1", "iss": "https://evil.example" }))),
         ("wrong audience", idp.logout_token(json!({ "sid": "idp-session-1", "aud": "someone-else" }))),
@@ -814,7 +818,7 @@ async fn a_logout_token_that_does_not_verify_changes_nothing() -> Result<()> {
     // A token the IdP never signed.
     let real = idp.logout_token(json!({ "sid": "idp-session-1" }));
     let tampered = format!("{}x", &real[..real.len() - 1]);
-    post_logout_token(&client, "company", &tampered).await.assert_status_bad_request();
+    post_logout_token(&client, "company", &tampered).await.assert_status(StatusCode::BAD_REQUEST);
     assert!(signed_in(&app, &laptop) && signed_in(&app, &phone));
     Ok(())
 }
@@ -828,13 +832,13 @@ async fn a_replayed_logout_token_is_accepted_but_does_nothing() -> Result<()> {
     let (laptop, phone) = two_sessions(&app, &idp, &client).await;
 
     let token = idp.logout_token(json!({ "sid": "idp-session-1" }));
-    post_logout_token(&client, "company", &token).await.assert_status_ok();
+    post_logout_token(&client, "company", &token).await.assert_status(StatusCode::OK);
     assert!(!signed_in(&app, &laptop));
 
     // The same delivery again must not reach forward and end a newer session.
     idp.set_sid(Some("idp-session-1"));
     let replacement = session_cookie(&run_flow(&app, &idp, &client, "company", "/").await).expect("new session");
-    post_logout_token(&client, "company", &token).await.assert_status_ok();
+    post_logout_token(&client, "company", &token).await.assert_status(StatusCode::OK);
     assert!(signed_in(&app, &replacement), "a retried delivery must not end a session started since");
     assert!(signed_in(&app, &phone));
     Ok(())
@@ -848,7 +852,7 @@ async fn logout_404s_for_a_provider_nobody_configured() -> Result<()> {
     let client = common::TestClient::new(app, tx);
 
     let token = idp.logout_token(json!({ "sid": "idp-session-1" }));
-    post_logout_token(&client, "nope", &token).await.assert_status_not_found();
+    post_logout_token(&client, "nope", &token).await.assert_status(StatusCode::NOT_FOUND);
     Ok(())
 }
 
@@ -866,7 +870,7 @@ async fn a_password_login_carries_no_idp_session_id() -> Result<()> {
 
     // A logout token for the SSO session must not reach the password session.
     let token = idp.logout_token(json!({ "sid": "idp-session-1" }));
-    post_logout_token(&client, "company", &token).await.assert_status_ok();
+    post_logout_token(&client, "company", &token).await.assert_status(StatusCode::OK);
     assert!(!signed_in(&app, &laptop));
     assert!(signed_in(&app, &password_session), "a password login is not the IdP's to end");
     Ok(())
@@ -902,6 +906,134 @@ async fn the_settings_api_is_gone() -> Result<()> {
     client
         .get_with_headers("/api/dashboard/admin/auth", vec![("cookie".to_string(), cookies)])
         .await
-        .assert_status_not_found();
+        .assert_status(StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[tokio::test]
+async fn callback_is_rate_limited() -> Result<()> {
+    let idp = spawn_mock_idp().await;
+    let mut config = config_with(&[("company", provider(&idp.issuer))]);
+    config.rate_limit.auth_burst = 2;
+    config.rate_limit.auth_period_seconds = 3600;
+    let app = Liwan::new_memory(config)?;
+    app.users.create("admin", "correct-horse-battery", UserRole::Admin)?;
+    app.onboarding.clear();
+    let (tx, _rx) = common::events();
+    let client = common::TestClient::new(app, tx);
+
+    let callback = "/api/dashboard/auth/external/callback?state=anything&code=unused";
+    for _ in 0..2 {
+        client.get(callback).await.assert_header("location", "/login?externalAuthError=state_mismatch");
+    }
+    client.get(callback).await.assert_status(StatusCode::TOO_MANY_REQUESTS);
+    // Start keeps its own bucket.
+    client.get("/api/dashboard/auth/external/start?provider=company").await.assert_status(StatusCode::SEE_OTHER);
+    Ok(())
+}
+
+// -- account self-service -----------------------------------------------------
+
+#[tokio::test]
+async fn me_reports_the_idp_display_name_and_no_password() -> Result<()> {
+    let idp = spawn_mock_idp().await;
+    let app = app_with(&[("company", provider(&idp.issuer))]);
+    let (tx, _rx) = common::events();
+    let client = common::TestClient::new(app.clone(), tx);
+
+    let headers = session_headers(&run_flow(&app, &idp, &client, "company", "/").await);
+    me(&client, &headers).await.assert_json(&json!({
+        "username": "jose-muller",
+        "displayName": "José Müller",
+        "role": "user",
+        "hasPassword": false,
+        "externalAccount": { "provider": "OpenID Connect", "manageUrl": null },
+    }));
+
+    idp.set_name(Some("José M. Müller"));
+    let headers = session_headers(&run_flow(&app, &idp, &client, "company", "/").await);
+    assert_eq!(me(&client, &headers).await.json::<Value>()["displayName"], "José M. Müller");
+    assert!(app.users.get("jose-m-muller").is_err(), "a renamed person keeps the account");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_sso_only_account_deletes_itself_and_returns_on_the_next_login() -> Result<()> {
+    let idp = spawn_mock_idp().await;
+    let groups = GroupsConfig { teams: team_mapping(&[("analytics", &["marketing"])]), ..Default::default() };
+    let app = mapped_app(&idp, groups, &[("marketing", "blog")]);
+    let (tx, _rx) = common::events();
+    let client = common::TestClient::new(app.clone(), tx);
+
+    idp.set_groups(Some(&["analytics"]));
+    let response = run_flow(&app, &idp, &client, "company", "/").await;
+    let session = session_cookie(&response).expect("session cookie");
+    let headers = session_headers(&response);
+    assert_eq!(teams_of(&app, "jose-muller"), ["marketing"]);
+
+    client.delete_with_headers("/api/dashboard/auth/me", headers.clone()).await.assert_status_success();
+    assert!(app.users.get("jose-muller").is_err());
+    assert!(!signed_in(&app, &session));
+    assert!(app.external_auth.account_for("jose-muller").await?.is_none());
+    assert!(teams_of(&app, "jose-muller").is_empty());
+    me(&client, &headers).await.assert_status(StatusCode::UNAUTHORIZED);
+
+    let response = run_flow(&app, &idp, &client, "company", "/").await;
+    assert_eq!(location(&response), "/");
+    assert_eq!(teams_of(&app, "jose-muller"), ["marketing"]);
+    assert_eq!(visible_projects(&client, &session_headers(&response)).await, ["blog"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_last_admin_cannot_delete_itself_through_sso() -> Result<()> {
+    let idp = spawn_mock_idp().await;
+    let groups = GroupsConfig { admin: strings(&["liwan-admins"]), ..Default::default() };
+    let app = app_with(&[("company", ProviderConfig { groups: Some(groups), ..provider(&idp.issuer) })]);
+    let (tx, _rx) = common::events();
+    let client = common::TestClient::new(app.clone(), tx);
+
+    idp.set_groups(Some(&["liwan-admins"]));
+    let headers = session_headers(&run_flow(&app, &idp, &client, "company", "/").await);
+    assert!(app.users.delete("setup-admin")?);
+
+    client.delete_with_headers("/api/dashboard/auth/me", headers.clone()).await.assert_status(StatusCode::CONFLICT);
+    assert_eq!(app.users.get("jose-muller")?.role, UserRole::Admin);
+    me(&client, &headers).await.assert_status_success();
+    Ok(())
+}
+
+#[tokio::test]
+async fn sso_sessions_are_listed_and_revocable() -> Result<()> {
+    let idp = spawn_mock_idp().await;
+    let app = app_with(&[("company", provider(&idp.issuer))]);
+    let (tx, _rx) = common::events();
+    let client = common::TestClient::new(app.clone(), tx);
+    idp.set_sid(Some("idp-session-1"));
+    let laptop = session_headers(&run_flow(&app, &idp, &client, "company", "/").await);
+    idp.set_sid(Some("idp-session-2"));
+    let response = run_flow(&app, &idp, &client, "company", "/").await;
+    let phone = session_cookie(&response).expect("second session");
+    idp.set_sid(Some("idp-session-3"));
+    let tablet = session_cookie(&run_flow(&app, &idp, &client, "company", "/").await).expect("third session");
+
+    let path = "/api/dashboard/auth/me/sessions";
+    let sessions: Vec<Value> = client.get_with_headers(path, laptop.clone()).await.json();
+    assert_eq!(sessions.len(), 3);
+    assert_eq!(sessions.iter().filter(|session| session["current"] == true).count(), 1);
+    let phone_id = blake3::hash(phone.as_bytes()).to_hex().to_string();
+    assert!(sessions.iter().any(|session| session["id"] == phone_id));
+
+    client.delete_with_headers(&format!("{path}/{phone_id}"), laptop.clone()).await.assert_status_success();
+    assert!(!signed_in(&app, &phone));
+    assert!(signed_in(&app, &tablet));
+    let sessions: Vec<Value> = client.get_with_headers(path, laptop.clone()).await.json();
+    assert_eq!(sessions.len(), 2);
+
+    // A listed SSO session still carries its IdP session id.
+    let token = idp.logout_token(json!({ "sid": "idp-session-3" }));
+    post_logout_token(&client, "company", &token).await.assert_status(StatusCode::OK);
+    assert!(!signed_in(&app, &tablet));
+    me(&client, &laptop).await.assert_status_success();
     Ok(())
 }

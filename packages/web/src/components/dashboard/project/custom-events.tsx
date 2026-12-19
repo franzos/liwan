@@ -4,13 +4,22 @@ import { useDeferredValue, useState } from "react";
 import { XIcon, ZapIcon, ZoomInIcon } from "lucide-react";
 
 import { Dialog } from "@/components/ui/dialog";
-import { LoadingSpinner } from "@/components/ui/loading";
 import { useCustomEvents } from "@/hooks/api";
-import { cls, formatMetricVal, fuzzyFilter } from "@/utils";
+import { cls, fuzzyFilter } from "@/utils";
 import type { ProjectQuery } from ".";
 import { DimensionValueBar, DimensionValueButton } from "./dimensions";
+import { DimensionMetricValue } from "./dimensions/metric-value";
+import { ReportPagination, useReportPagination } from "./dimensions/pagination";
+import { formatMetricVal } from "./metric-format";
+import { ReportOverlay } from "./report-overlay";
 
-type EventRow = { name: string; completions: number; uniques: number };
+type EventRow = {
+	name: string;
+	completions?: number | null;
+	uniques?: number | null;
+	comparisonCompletions?: number | null;
+	comparisonUniques?: number | null;
+};
 
 const uniquesTitle =
 	"Distinct visitor groups, not individual people. Groups rotate daily; events without visitor metadata count separately.";
@@ -18,8 +27,8 @@ const uniquesTitle =
 const EventsHeader = ({ children }: { children?: React.ReactNode }) => (
 	<div className={cardStyles.dimensionHeader}>
 		<div>Events</div>
-		<div className={cardStyles.metricColumn}>Completions</div>
-		<div className={cardStyles.metricColumn} title={uniquesTitle}>
+		<div className={cls(cardStyles.metricColumn, cardStyles.metricHeading)}>Completions</div>
+		<div className={cls(cardStyles.metricColumn, cardStyles.metricHeading)} title={uniquesTitle}>
 			Uniques
 		</div>
 		{children}
@@ -41,85 +50,114 @@ export const CustomEventsCard = ({
 	const events = useCustomEvents({
 		projectId: query.project.id,
 		range: query.range,
-		filters: unsupportedFilter ? [] : query.filters,
-		enabled: !query.project.customEventsHidden,
+		filters: query.filters,
+		enabled: query.enabled && !query.project.customEventsHidden && !unsupportedFilter,
+		comparisonRange: query.comparisonRange,
 	});
+	const isLoading = events.isLoading || (!query.enabled && !unsupportedFilter && !events.data && !events.error);
 	const rows = (events.data?.rows ?? []).filter(
 		(row) => query.eventName === "pageview" || row.name === query.eventName,
 	);
 	const searchResults = deferredSearch ? fuzzyFilter(deferredSearch, rows, ["name"]) : rows;
+	const { pageRows, hasPages, previous, next } = useReportPagination(rows, query);
 
 	if (query.project.customEventsHidden) return null;
 
-	const empty = events.error
-		? "No data available"
-		: unsupportedFilter
-			? "Entry and exit page filters are not supported for custom events."
-			: !events.isLoading && rows.length === 0
-				? "No custom events in this range"
-				: undefined;
-	const biggest = rows[0]?.completions ?? 0;
+	const failed = !isLoading && !unsupportedFilter && !!events.error;
+	const errorMessage = failed ? "Could not load this breakdown." : undefined;
+	const empty = unsupportedFilter
+		? "Entry and exit page filters are not supported for custom events."
+		: !isLoading && !failed && rows.length === 0
+			? "No custom events in this range"
+			: undefined;
+	const biggest = rows.reduce((max, row) => Math.max(max, row.completions ?? 0, row.comparisonCompletions ?? 0), 0);
 	const renderRow = (row: EventRow) => (
-		<div key={row.name} className={cardStyles.dimensionRow}>
-			<DimensionValueBar value={row.completions} biggest={biggest} selected={query.eventName === row.name}>
+		<div
+			key={row.name}
+			className={cardStyles.dimensionRow}
+			title={
+				row.comparisonCompletions === undefined
+					? undefined
+					: `Comparison: ${formatMetricVal(row.comparisonCompletions, "views")} completions, ${formatMetricVal(row.comparisonUniques, "unique_visitors")} uniques`
+			}
+		>
+			<DimensionValueBar
+				value={row.completions}
+				comparisonValue={row.comparisonCompletions}
+				biggest={biggest}
+				metric="views"
+				selected={query.eventName === row.name}
+			>
 				<ZapIcon size={16} />
 				<DimensionValueButton onSelect={() => onSelectEvent(query.eventName === row.name ? "pageview" : row.name)}>
 					{row.name}
 				</DimensionValueButton>
 			</DimensionValueBar>
-			<div className={cardStyles.metricColumn}>{formatMetricVal(row.completions, "views")}</div>
-			<div className={cardStyles.metricColumn}>{formatMetricVal(row.uniques, "unique_visitors")}</div>
+			<DimensionMetricValue
+				className={cardStyles.metricColumn}
+				value={row.completions}
+				comparisonValue={row.comparisonCompletions}
+				metric="views"
+			/>
+			<DimensionMetricValue
+				className={cardStyles.metricColumn}
+				value={row.uniques}
+				comparisonValue={row.comparisonUniques}
+				metric="unique_visitors"
+			/>
 		</div>
 	);
 
 	return (
 		<article className={cardStyles.card}>
 			<EventsHeader />
-			<div className={cardStyles.dimensionTable} style={{ "--count": 6 } as React.CSSProperties}>
-				{events.isLoading && (
-					<div className={cardStyles.loadingOverlay} data-no-delay={rows.length === 0}>
-						<LoadingSpinner immediate />
-					</div>
-				)}
+			<div className={cardStyles.dimensionTable} aria-busy={isLoading} inert={failed}>
+				<ReportOverlay loading={isLoading} delayed={!!events.data} />
 				{empty ? (
 					<div className={cardStyles.dimensionEmpty}>
 						<div>{empty}</div>
 					</div>
 				) : (
-					rows.slice(0, 6).map(renderRow)
+					pageRows?.map(renderRow)
 				)}
 			</div>
-			<Dialog
-				title="Events"
-				description="Custom event completions and unique visitor groups."
-				hideTitle
-				hideDescription
-				autoOverflow
-				className={cardStyles.detailsModal}
-				trigger={
-					<button type="button" className={cls(cardStyles.showMore, empty && cardStyles.showMoreHidden)}>
-						<ZoomInIcon size={16} />
-						Show details
-					</button>
-				}
-			>
-				<div className={cardStyles.dimensionTable} style={{ "--count": searchResults.length } as React.CSSProperties}>
-					<EventsHeader>
-						<Dialog.Close className={cardStyles.detailsClose} aria-label="Close dialog">
-							<XIcon size={20} />
-						</Dialog.Close>
-					</EventsHeader>
-					<input
-						type="search"
-						placeholder="Search"
-						value={search}
-						onChange={(event) => setSearch(event.target.value)}
-						className={cardStyles.search}
-					/>
-					{searchResults.map(renderRow)}
-					{events.data?.truncated && <div className={cardStyles.dimensionEmpty}>Showing the top events only.</div>}
-				</div>
-			</Dialog>
+			<div className={cardStyles.cardFooter} inert={failed}>
+				<Dialog
+					title="Events"
+					description="Custom event completions and unique visitor groups."
+					hideTitle
+					hideDescription
+					className={cardStyles.detailsModal}
+					trigger={
+						<button type="button" className={cls(cardStyles.showMore, empty && cardStyles.showMoreHidden)}>
+							<ZoomInIcon size={16} />
+							Show details
+						</button>
+					}
+				>
+					<div className={cardStyles.dimensionTable} style={{ "--count": searchResults.length } as React.CSSProperties}>
+						<EventsHeader>
+							<Dialog.Close className={cardStyles.detailsClose} aria-label="Close dialog">
+								<XIcon size={20} />
+							</Dialog.Close>
+						</EventsHeader>
+						<input
+							type="search"
+							placeholder="Search"
+							value={search}
+							onChange={(event) => setSearch(event.target.value)}
+							className={cardStyles.search}
+						/>
+						<div className={cardStyles.detailRows} aria-busy={isLoading} data-error={failed || undefined}>
+							{searchResults.map(renderRow)}
+							<ReportOverlay loading={isLoading} delayed={!!events.data} error={errorMessage} />
+							{events.data?.truncated && <div className={cardStyles.dimensionEmpty}>Showing the top events only.</div>}
+						</div>
+					</div>
+				</Dialog>
+				{hasPages && !empty && !failed && <ReportPagination previous={previous} next={next} />}
+			</div>
+			<ReportOverlay className={cardStyles.reportError} error={errorMessage} />
 		</article>
 	);
 };

@@ -21,6 +21,13 @@ pub struct LiwanUsers {
     pub(crate) pool: SqlitePool,
 }
 
+/// Account details for the user list.
+pub struct ListedUser {
+    pub username: String,
+    pub display_name: String,
+    pub role: models::UserRole,
+}
+
 impl LiwanUsers {
     pub fn new(pool: SqlitePool) -> Self {
         Self { pool }
@@ -34,6 +41,22 @@ impl LiwanUsers {
         let hash: Option<String> = stmt.query_row([username], |row| row.get(0))?;
         // SSO-only accounts have a NULL hash; password auth must never succeed for them.
         Ok(hash.is_some_and(|hash| verify_password(password, &hash).is_ok()))
+    }
+
+    /// Return the effective display name and whether the user has a local password.
+    pub(crate) fn account_details(&self, username: &str) -> Result<(String, bool)> {
+        Ok(self.pool.get()?.query_row(
+            "select coalesce(display_name, provider_display_name, username), password_hash is not null
+             from users where username = ?",
+            [username],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    }
+
+    /// Set a display name, or clear it to use the account's default.
+    pub(crate) fn set_display_name(&self, username: &str, display_name: Option<&str>) -> Result<()> {
+        self.pool.get()?.execute("update users set display_name = ? where username = ?", (display_name, username))?;
+        Ok(())
     }
 
     /// Get a user by username
@@ -52,17 +75,18 @@ impl LiwanUsers {
     }
 
     /// Get all users
-    pub fn all(&self) -> Result<Vec<models::User>> {
+    pub fn all(&self) -> Result<Vec<ListedUser>> {
         let conn = self.pool.get()?;
-        let mut stmt = conn.prepare("select username, role from users")?;
+        let mut stmt =
+            conn.prepare("select username, coalesce(display_name, provider_display_name, username), role from users")?;
         let users = stmt.query_map([], |row| {
-            Ok(models::User {
-                username: row.get("username")?,
-                role: row.get::<_, String>("role")?.try_into().unwrap_or_default(),
-                access: models::Access::default(),
+            Ok(ListedUser {
+                username: row.get(0)?,
+                display_name: row.get(1)?,
+                role: row.get::<_, String>(2)?.try_into().unwrap_or_default(),
             })
         })?;
-        Ok(users.collect::<Result<Vec<models::User>, rusqlite::Error>>()?)
+        Ok(users.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Create a new user
@@ -162,20 +186,23 @@ impl LiwanUsers {
         Ok(PasswordUpdateOutcome::Updated)
     }
 
-    /// Delete a user, their team memberships and every session issued to them.
-    /// Sessions join to users on `lower(username)`, so leaving them behind hands
-    /// the account to whoever takes the name next. They are cleared only once the
-    /// row is really gone, so a name that matches nothing is a no-op.
-    pub fn delete(&self, username: &str) -> Result<()> {
+    /// Delete a user, unless they are the last administrator.
+    pub fn delete(&self, username: &str) -> Result<bool> {
         let username = username.to_lowercase();
         let mut conn = self.pool.get()?;
-        let tx = conn.transaction()?;
-        if tx.execute("delete from users where username = ?", [&username])? > 0 {
-            tx.execute("delete from sessions where lower(username) = lower(?)", [&username])?;
-            tx.execute("delete from team_users where username = ?", [&username])?;
+        let transaction = conn.transaction()?;
+        let deleted = transaction.execute(
+            "delete from users where username = ?1 and
+             (role != 'admin' or exists(select 1 from users where role = 'admin' and username != ?1))",
+            [&username],
+        )?;
+        if deleted == 0 {
+            return Ok(false);
         }
-        tx.commit()?;
-        Ok(())
+        transaction.execute("delete from sessions where lower(username) = ?", [&username])?;
+        transaction.execute("delete from team_users where username = ?", [&username])?;
+        transaction.commit()?;
+        Ok(true)
     }
 }
 
@@ -185,7 +212,10 @@ mod tests {
     use crate::app::Liwan;
     use crate::app::models::UserRole;
     use crate::config::Config;
-    use chrono::Utc;
+
+    fn expires() -> jiff::Timestamp {
+        jiff::Timestamp::now() + jiff::SignedDuration::from_hours(14 * 24)
+    }
 
     #[test]
     fn update_password_refuses_sso_only_account() {
@@ -247,10 +277,10 @@ mod tests {
     fn delete_invalidates_sessions_so_a_recreated_user_does_not_inherit_them() {
         let app = Liwan::new_memory(Config::default()).unwrap();
         app.users.create("bob", "password", UserRole::User).unwrap();
-        app.sessions.create("session-1", "bob", Utc::now() + chrono::Duration::days(14)).unwrap();
+        app.sessions.create("session-1", "bob", expires(), None, None, None, None).unwrap();
         assert!(app.sessions.get("session-1").unwrap().is_some());
 
-        app.users.delete("bob").unwrap();
+        assert!(app.users.delete("bob").unwrap());
         app.users.create("bob", "another-password", UserRole::Admin).unwrap();
         assert!(app.sessions.get("session-1").unwrap().is_none());
     }
@@ -259,10 +289,10 @@ mod tests {
     fn delete_removes_sessions_regardless_of_case() {
         let app = Liwan::new_memory(Config::default()).unwrap();
         app.users.create("bob", "password", UserRole::User).unwrap();
-        app.sessions.create("session-1", "BoB", Utc::now() + chrono::Duration::days(14)).unwrap();
+        app.sessions.create("session-1", "BoB", expires(), None, None, None, None).unwrap();
         assert!(app.sessions.get("session-1").unwrap().is_some());
 
-        app.users.delete("bob").unwrap();
+        assert!(app.users.delete("bob").unwrap());
         app.users.create("bob", "another-password", UserRole::User).unwrap();
         assert!(app.sessions.get("session-1").unwrap().is_none());
     }
@@ -274,7 +304,7 @@ mod tests {
         let team = app.teams.create("Editors").unwrap();
         app.users.update("bob", UserRole::User, std::slice::from_ref(&team)).unwrap();
 
-        app.users.delete("bob").unwrap();
+        assert!(app.users.delete("bob").unwrap());
         app.users.create("bob", "another-password", UserRole::User).unwrap();
         assert!(app.teams.all().unwrap().iter().all(|team| team.users.is_empty()));
     }
@@ -283,10 +313,18 @@ mod tests {
     fn delete_with_a_non_matching_name_leaves_sessions_alone() {
         let app = Liwan::new_memory(Config::default()).unwrap();
         app.users.create("bob", "password", UserRole::User).unwrap();
-        app.sessions.create("session-1", "bob", Utc::now() + chrono::Duration::days(14)).unwrap();
-        app.sessions.create("session-2", "carol", Utc::now() + chrono::Duration::days(14)).unwrap();
+        app.sessions.create("session-1", "bob", expires(), None, None, None, None).unwrap();
+        app.users
+            .pool
+            .get()
+            .unwrap()
+            .execute(
+                "insert into sessions (id, username, expires_at) values ('session-2', 'carol', ?)",
+                [crate::utils::timestamp::SqlTimestamp(expires())],
+            )
+            .unwrap();
 
-        app.users.delete("carol").unwrap();
+        assert!(!app.users.delete("carol").unwrap());
         assert!(app.users.get("bob").is_ok());
         assert!(app.sessions.get("session-1").unwrap().is_some());
         let orphans: u32 = app

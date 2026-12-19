@@ -1,6 +1,6 @@
 use std::{borrow::Cow, collections::HashSet, fmt::Display, num::NonZeroU32, str::FromStr};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -10,7 +10,7 @@ pub struct Event {
     pub entity_id: String,
     pub visitor_group_id: String,
     pub event: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub fqdn: Option<String>,
     pub path: Option<String>,
     pub referrer: Option<String>,
@@ -33,33 +33,16 @@ pub struct Event {
 pub type EventProperties = BTreeMap<String, String>;
 
 impl Event {
-    /// Serialize properties as a DuckDB map literal, since `duckdb-rs` cannot bind MAP values.
-    // TODO: duckdb-neo should support MAP values directly
-    pub fn properties_literal(&self) -> Option<String> {
+    /// Bind properties as a native DuckDB map value.
+    pub fn properties(&self) -> Option<duckdb::types::Value> {
+        use duckdb::types::{OrderedMap, Value};
+
         if self.properties.is_empty() {
             return None;
         }
-        let quote = |literal: &mut String, text: &str| {
-            literal.push('\'');
-            for c in text.chars() {
-                if matches!(c, '\\' | '\'') {
-                    literal.push('\\');
-                }
-                literal.push(c);
-            }
-            literal.push('\'');
-        };
-        let mut literal = String::from("{");
-        for (i, (key, value)) in self.properties.iter().enumerate() {
-            if i > 0 {
-                literal.push_str(", ");
-            }
-            quote(&mut literal, key);
-            literal.push('=');
-            quote(&mut literal, value);
-        }
-        literal.push('}');
-        Some(literal)
+        let entries: Vec<_> =
+            self.properties.iter().map(|(key, value)| (Value::Text(key.clone()), Value::Text(value.clone()))).collect();
+        Some(Value::Map(OrderedMap::from(entries)))
     }
 }
 
@@ -76,7 +59,7 @@ pub struct EventExit {
     pub entity_id: String,
     pub visitor_group_id: String,
     pub event: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub fqdn: Option<String>,
     pub path: Option<String>,
 }
@@ -144,9 +127,9 @@ pub struct ApiKey {
     pub entities: AccessScope,
     pub projects: AccessScope,
     pub permissions: Vec<AccessPermission>,
-    pub created_at: DateTime<Utc>,
-    pub last_used_at: Option<DateTime<Utc>>,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub last_used_at: Option<Timestamp>,
+    pub expires_at: Option<Timestamp>,
 }
 
 /// A scope covering every resource or a selected set of IDs.
@@ -259,7 +242,7 @@ pub enum ApiKeyExpiration {
 }
 
 impl ApiKeyExpiration {
-    pub fn expires_at(self) -> Option<DateTime<Utc>> {
+    pub fn expires_at(self) -> Option<Timestamp> {
         let days = match self {
             Self::Never => return None,
             Self::SevenDays => 7,
@@ -267,7 +250,7 @@ impl ApiKeyExpiration {
             Self::SixtyDays => 60,
             Self::NinetyDays => 90,
         };
-        Some(Utc::now() + chrono::Duration::days(days))
+        Some(Timestamp::now() + jiff::SignedDuration::from_hours(24 * days))
     }
 }
 
@@ -663,7 +646,7 @@ mod tests {
             entity_id: "entity".to_string(),
             visitor_group_id: "visitor".to_string(),
             event: "pageview".to_string(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             fqdn: None,
             path: None,
             referrer: None,
@@ -842,14 +825,13 @@ impl TryFrom<String> for UserRole {
     }
 }
 
-#[macro_export]
 macro_rules! event_params {
     ($event:expr) => {
         duckdb::params![
             $event.entity_id,
             $event.visitor_group_id,
             $event.event,
-            $event.created_at,
+            $crate::utils::timestamp::SqlTimestamp($event.created_at),
             $event.fqdn,
             $event.path,
             $event.referrer,
@@ -867,10 +849,10 @@ macro_rules! event_params {
             None::<std::time::Duration>,
             $event.screen_width,
             $event.orientation,
-            None::<chrono::DateTime<chrono::Utc>>,
-            $event.properties_literal(),
+            None::<$crate::utils::timestamp::SqlTimestamp>,
+            $event.properties(),
         ]
     };
 }
 
-pub use event_params;
+pub(crate) use event_params;

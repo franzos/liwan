@@ -2,33 +2,26 @@ import tooltipStyles from "../hover-tooltip.module.css";
 import styles from "./map.module.css";
 
 import type { CSSProperties, MouseEvent } from "react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { geoMercator, geoPath } from "d3-geo";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { select } from "d3-selection";
-import type { ZoomBehavior } from "d3-zoom";
+import type { D3ZoomEvent, ZoomBehavior } from "d3-zoom";
 import { zoom as d3Zoom, zoomIdentity } from "d3-zoom";
 import { autoUpdate, FloatingPortal, flip, offset, shift, useFloating } from "@floating-ui/react";
 import { RotateCcwIcon } from "lucide-react";
-import * as topo from "topojson-client";
-import type { GeometryCollection, Topology } from "topojson-specification";
 
 import type { DimensionTableRow, Metric } from "@/constants";
 import { metricNames } from "@/constants";
-import { cls, formatMetricVal } from "@/utils";
+import { cls } from "@/utils";
 import geo from "../../../../../../../data/geo.json";
+import { CountryFlag } from "../icons";
+import { formatMetricVal } from "../metric-format";
+import { createMapFeatures, lensOffset, lensScale, type MapTopology, mapSize } from "./paths";
 
-const projection = geoMercator().scale(125).center([45, 45]);
-const pathGenerator = geoPath(projection);
-
-type GeoProps = { name: string; iso: string };
-
-const features = topo
-	.feature<GeoProps>(geo as unknown as Topology, geo.objects.geo as GeometryCollection<GeoProps>)
-	.features.map((feature) => ({
-		path: pathGenerator(feature),
-		name: feature.properties.name,
-		iso: feature.properties.iso,
-	}));
+const features = createMapFeatures(geo as MapTopology);
+const initialZoom = zoomIdentity
+	.translate(mapSize.width / 2, mapSize.height / 2)
+	.scale(1.25)
+	.translate(-mapSize.width / 2, -mapSize.height / 2);
 
 type Location = {
 	name: string;
@@ -36,16 +29,45 @@ type Location = {
 };
 
 const getCountries = (data: DimensionTableRow[]) => {
-	const countries = new Map<string, number>();
+	const countries = new Map<string, number | null>();
 	for (const row of data) {
-		countries.set(row.dimensionValue, row.value);
+		if (row.dimensionValue) countries.set(row.dimensionValue, row.value ?? null);
 	}
 	return countries;
 };
 
 export const Worldmap = ({ metric, data }: { metric: Metric; data?: DimensionTableRow[] }) => {
 	const svgRef = useRef<SVGSVGElement | null>(null);
-	const containerRef = useRef<HTMLDivElement | null>(null);
+	const countriesRef = useRef<SVGGElement | null>(null);
+	const displacementRef = useRef<SVGFEDisplacementMapElement | null>(null);
+	const displacementScale = useRef(lensScale);
+	const panning = useRef(false);
+	const lensId = useId();
+	const [lensTexture, setLensTexture] = useState<string>();
+
+	useEffect(() => {
+		const canvas = document.createElement("canvas");
+		canvas.width = 64;
+		canvas.height = 40;
+		const context = canvas.getContext("2d");
+		if (!context) return;
+
+		const image = context.createImageData(canvas.width, canvas.height);
+		for (let y = 0; y < canvas.height; y++) {
+			for (let x = 0; x < canvas.width; x++) {
+				const offset = lensOffset(
+					((x + 0.5) * mapSize.width) / canvas.width,
+					((y + 0.5) * mapSize.height) / canvas.height,
+				);
+				const index = (y * canvas.width + x) * 4;
+				image.data[index] = (0.5 + offset.x) * 255;
+				image.data[index + 1] = (0.5 + offset.y) * 255;
+				image.data[index + 3] = 255;
+			}
+		}
+		context.putImageData(image, 0, 0);
+		setLensTexture(canvas.toDataURL());
+	}, []);
 
 	const [moved, setMoved] = useState(false);
 	const movedRef = useRef(false);
@@ -58,65 +80,104 @@ export const Worldmap = ({ metric, data }: { metric: Metric; data?: DimensionTab
 		whileElementsMounted: autoUpdate,
 	});
 
-	const biggest = useMemo(() => data?.reduce((a, b) => (a.value > b.value ? a : b), data[0]), [data]);
+	const biggest = useMemo(() => data?.reduce((max, row) => Math.max(max, row.value ?? 0), 0) ?? 0, [data]);
 	const countries = useMemo(() => getCountries(data ?? []), [data]);
 
 	const zoomBehavior = useRef<ZoomBehavior<SVGSVGElement, unknown>>(null);
 	useEffect(() => {
 		const svgElement = svgRef.current;
-		if (!svgElement) return;
+		const countriesLayer = countriesRef.current;
+		if (!svgElement || !countriesLayer) return;
 
+		let frame = 0;
 		const behavior = d3Zoom<SVGSVGElement, unknown>()
-			.scaleExtent([1, 8]) // Min and max zoom levels
-			.on("zoom", (event) => {
-				select(svgElement).select("g").attr("transform", event.transform);
-				if (!movedRef.current) {
-					movedRef.current = true;
-					setMoved(true);
+			.scaleExtent([0.8, 8])
+			.on("start", ({ sourceEvent }: D3ZoomEvent<SVGSVGElement, unknown>) => {
+				if (sourceEvent?.type !== "mousedown" && sourceEvent?.type !== "touchstart") return;
+				panning.current = true;
+				setCurrentLocation(null);
+			})
+			.on("zoom", ({ transform }: D3ZoomEvent<SVGSVGElement, unknown>) => {
+				cancelAnimationFrame(frame);
+				frame = requestAnimationFrame(() => {
+					countriesLayer.setAttribute("transform", transform.toString());
+					const scale = lensScale * Math.max(1, initialZoom.k / transform.k);
+					if (scale !== displacementScale.current) {
+						displacementScale.current = scale;
+						displacementRef.current?.setAttribute("scale", String(scale));
+					}
+				});
+				const hasMoved =
+					transform.k !== initialZoom.k || transform.x !== initialZoom.x || transform.y !== initialZoom.y;
+				if (movedRef.current !== hasMoved) {
+					movedRef.current = hasMoved;
+					setMoved(hasMoved);
 				}
+			})
+			.on("end", () => {
+				panning.current = false;
 			});
 		zoomBehavior.current = behavior;
-		select(svgElement).call(behavior);
+		select(svgElement).call(behavior).call(behavior.transform, initialZoom);
 
 		return () => {
+			cancelAnimationFrame(frame);
 			select(svgElement).on(".zoom", null);
-			behavior.on("zoom", null);
+			behavior.on("start zoom end", null);
+			panning.current = false;
 			zoomBehavior.current = null;
 		};
 	}, []);
 
-	const updateTooltipPosition = useCallback(
-		(event: MouseEvent<SVGPathElement>) => {
-			refs.setPositionReference({
-				getBoundingClientRect: () => new DOMRect(event.clientX, event.clientY, 0, 0),
-			});
-			update();
-		},
-		[refs, update],
-	);
+	const moveTooltip = (event: MouseEvent<SVGSVGElement>) => {
+		if (panning.current) return;
+		const { clientX, clientY, currentTarget: svg } = event;
+		let point = new DOMPoint(clientX, clientY);
+		const matrix = lensTexture && svg.getScreenCTM();
+		if (matrix) {
+			// SVG filters leave hit targets unchanged. Sample the same source position as the lens.
+			const local = point.matrixTransform(matrix.inverse());
+			if (local.x < 0 || local.x > mapSize.width || local.y < 0 || local.y > mapSize.height) {
+				setCurrentLocation(null);
+				return;
+			}
+			const offset = lensOffset(local.x, local.y);
+			point = new DOMPoint(
+				local.x + displacementScale.current * offset.x,
+				local.y + displacementScale.current * offset.y,
+			).matrixTransform(matrix);
+		}
+		const path = document.elementFromPoint(point.x, point.y)?.closest<SVGPathElement>("[data-map-country]");
+		const location = path && svg.contains(path) ? features[Number(path.dataset.mapCountry)] : null;
+		setCurrentLocation(location);
+		if (!location) return;
+		refs.setPositionReference({ getBoundingClientRect: () => new DOMRect(clientX, clientY, 0, 0) });
+		update();
+	};
 
 	const landmasses = useMemo(
 		() =>
-			features.map((feature, index) => (
-				<Landmass
-					key={index}
-					feature={feature}
-					countries={countries}
-					biggest={biggest}
-					onSetLocation={setCurrentLocation}
-					onTooltipMove={updateTooltipPosition}
-					metric={metric}
-				/>
-			)),
-		[countries, biggest, metric, updateTooltipPosition],
+			features.map((feature, index) => {
+				const value = countries.get(feature.iso);
+				return (
+					<path
+						key={index}
+						d={feature.path}
+						className={styles.geo}
+						data-map-country={index}
+						data-inverted={metric === "bounce_rate"}
+						data-ignored={value == null}
+						style={{ "--percent": biggest > 0 ? (value ?? 0) / biggest : 0 } as CSSProperties}
+					/>
+				);
+			}),
+		[countries, biggest, metric],
 	);
 
 	const resetZoom = () => {
 		setCurrentLocation(null);
 		if (zoomBehavior.current && svgRef.current) {
-			select(svgRef.current).call(zoomBehavior.current.transform, zoomIdentity);
-			movedRef.current = false;
-			setMoved(false);
+			select(svgRef.current).call(zoomBehavior.current.transform, initialZoom);
 		}
 	};
 
@@ -124,27 +185,53 @@ export const Worldmap = ({ metric, data }: { metric: Metric; data?: DimensionTab
 		() =>
 			currentLocation && {
 				name: currentLocation?.name ?? "",
-				value: formatMetricVal(countries.get(currentLocation.iso) ?? 0, metric),
+				value: formatMetricVal(countries.get(currentLocation.iso), metric),
 			},
 		[currentLocation, countries, metric],
 	);
 
 	return (
-		<div ref={containerRef} className={styles.worldmap}>
+		<div className={styles.worldmap}>
 			<button type="button" className={cls(styles.reset, moved && styles.moved)} onClick={resetZoom}>
 				<RotateCcwIcon size={18} />
 			</button>
 
-			<svg ref={svgRef} style={{ display: "block" }} viewBox={"0 0 800 500"}>
+			<svg
+				ref={svgRef}
+				viewBox={`0 0 ${mapSize.width} ${mapSize.height}`}
+				preserveAspectRatio="xMidYMid slice"
+				onMouseMove={moveTooltip}
+				onMouseLeave={() => setCurrentLocation(null)}
+			>
 				<title>World map</title>
-				<g>{landmasses}</g>
+				<defs>
+					<filter id={lensId} x={0} y={0} {...mapSize} filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
+						<feImage href={lensTexture} {...mapSize} preserveAspectRatio="none" result="lens" />
+						<feDisplacementMap
+							ref={displacementRef}
+							in="SourceGraphic"
+							in2="lens"
+							scale={lensScale}
+							xChannelSelector="R"
+							yChannelSelector="G"
+						/>
+					</filter>
+				</defs>
+				<g filter={lensTexture ? `url(#${lensId})` : undefined}>
+					<g ref={countriesRef} transform={initialZoom.toString()}>
+						{landmasses}
+					</g>
+				</g>
 			</svg>
 
 			{currentLocation && (
 				<FloatingPortal>
 					<div ref={refs.setFloating} className={styles.tooltipContainer} style={floatingStyles}>
-						<div className={tooltipStyles.tooltip}>
-							<h2>{currentTooltip?.name}</h2>
+						<div className={cls(tooltipStyles.tooltip, styles.mapTooltip)}>
+							<h2 className={styles.tooltipHeading}>
+								<CountryFlag code={currentLocation.iso} />
+								<span>{currentTooltip?.name}</span>
+							</h2>
 							<h3>
 								<span>{metricNames[metric]}</span> <span>{currentTooltip?.value}</span>
 							</h3>
@@ -153,42 +240,5 @@ export const Worldmap = ({ metric, data }: { metric: Metric; data?: DimensionTab
 				</FloatingPortal>
 			)}
 		</div>
-	);
-};
-
-const Landmass = ({
-	feature,
-	countries,
-	biggest,
-	onSetLocation,
-	onTooltipMove,
-	metric,
-}: {
-	feature: (typeof features)[number];
-	countries: Map<string, number>;
-	biggest?: DimensionTableRow;
-	onSetLocation: (location: Location | null) => void;
-	onTooltipMove: (event: MouseEvent<SVGPathElement>) => void;
-	metric: Metric;
-}) => {
-	const percent = useMemo(
-		() => (countries.get(feature.iso) ?? 0) / (biggest?.value ?? 100),
-		[countries, feature.iso, biggest],
-	);
-
-	return (
-		<path
-			d={feature.path || ""}
-			className={styles.geo}
-			data-inverted={metric === "bounce_rate"}
-			data-ignored={metric === "bounce_rate" && (percent === 0 || percent === 100)}
-			style={{ "--percent": percent } as CSSProperties}
-			onMouseEnter={(event) => {
-				onTooltipMove(event);
-				onSetLocation({ name: feature.name, iso: feature.iso });
-			}}
-			onMouseMove={onTooltipMove}
-			onMouseLeave={() => onSetLocation(null)}
-		/>
 	);
 };

@@ -294,6 +294,11 @@ impl JtiCache {
         }
         seen.insert(jti.to_string(), now).is_none()
     }
+
+    /// Forgets an id whose handling failed, so the sender's retry is applied.
+    pub fn remove(&self, jti: &str) {
+        self.seen.lock().expect("jti cache lock poisoned").remove(jti);
+    }
 }
 
 impl Default for JtiCache {
@@ -511,5 +516,8 @@ mod tests {
         let expired = JtiCache::new(Duration::ZERO);
         assert!(expired.insert("first"));
         assert!(expired.insert("first"), "the entry aged out before the second delivery");
+
+        cache.remove("first");
+        assert!(cache.insert("first"), "a delivery whose handling failed is applied on retry");
     }
 }

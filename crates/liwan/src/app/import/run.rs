@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use ::matomo::MatomoClient;
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
+use jiff::{Timestamp, civil, tz::TimeZone};
 
 use crate::app::Liwan;
 use crate::app::import::{
@@ -77,7 +77,7 @@ pub async fn run_matomo(config: Config, opts: MatomoImportOptions) -> Result<()>
             cap: Duration::from_secs(60),
         },
         page_delay: opts.page_delay,
-        run_start: Utc::now(),
+        run_start: Timestamp::now(),
     };
 
     let mut failed = Vec::new();
@@ -109,14 +109,14 @@ struct SiteImport<'a> {
     drop_local_urls: bool,
     policy: matomo::RetryPolicy,
     page_delay: Duration,
-    run_start: DateTime<Utc>,
+    run_start: Timestamp,
 }
 
 async fn import_site(
     ctx: &SiteImport<'_>,
     mapping: &SiteMapping,
     settings: &ResolvedCollectionSettings,
-    watermark: DateTime<Utc>,
+    watermark: Timestamp,
     stats: &mut ImportStats,
 ) -> Result<()> {
     if !ctx.dry_run {
@@ -149,7 +149,7 @@ async fn import_chunks(
     ctx: &SiteImport<'_>,
     mapping: &SiteMapping,
     settings: &ResolvedCollectionSettings,
-    chunks: &[(DateTime<Utc>, DateTime<Utc>)],
+    chunks: &[(Timestamp, Timestamp)],
     stats: &mut ImportStats,
 ) -> Result<()> {
     for &(lo, hi) in chunks {
@@ -205,7 +205,7 @@ async fn import_chunks(
                     source: SOURCE.to_string(),
                     id_site: mapping.id_site,
                     entity_id: mapping.entity_id.clone(),
-                    last_timestamp: hi.timestamp(),
+                    last_timestamp: hi.as_second(),
                 },
             )?;
         }
@@ -224,10 +224,9 @@ fn parse_site_mapping(raw: &str) -> Result<SiteMapping> {
     Ok(SiteMapping { id_site: id_site.into(), entity_id: entity_id.to_string() })
 }
 
-fn parse_since(raw: &str) -> Result<DateTime<Utc>> {
-    let date = NaiveDate::parse_from_str(raw, "%Y-%m-%d")
-        .with_context(|| format!("invalid --since '{raw}': expected YYYY-MM-DD"))?;
-    Ok(date.and_time(NaiveTime::MIN).and_utc())
+fn parse_since(raw: &str) -> Result<Timestamp> {
+    let date: civil::Date = raw.parse().with_context(|| format!("invalid --since '{raw}': expected YYYY-MM-DD"))?;
+    Ok(date.to_zoned_datetime(TimeZone::UTC)?.timestamp())
 }
 
 fn resolve_token(flag: Option<&str>, env: Option<&str>) -> Result<String> {
@@ -240,7 +239,6 @@ fn resolve_token(flag: Option<&str>, env: Option<&str>) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
     #[test]
     fn site_mapping_parses_valid_input() {
@@ -272,7 +270,7 @@ mod tests {
 
     #[test]
     fn since_parses_as_start_of_day_utc() {
-        assert_eq!(parse_since("2024-05-01").unwrap(), Utc.with_ymd_and_hms(2024, 5, 1, 0, 0, 0).unwrap());
+        assert_eq!(parse_since("2024-05-01").unwrap(), "2024-05-01T00:00:00Z".parse::<jiff::Timestamp>().unwrap());
         assert!(parse_since("01.05.2024").unwrap_err().to_string().contains("expected YYYY-MM-DD"));
         assert!(parse_since("2024-13-01").is_err());
     }

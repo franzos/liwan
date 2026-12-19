@@ -14,6 +14,44 @@ a.card {
   transition: background-color 0.2s ease;
 }
 
+.reportOverlay {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  padding: 0.75rem;
+  color: var(--text);
+  background: color-mix(in srgb, var(--surface) 85%, transparent);
+  text-align: center;
+}
+
+.loadingOverlay {
+  inset: var(--report-loading-inset, 0);
+  background: color-mix(in srgb, var(--surface) 70%, transparent);
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+  animation: showReportLoading 0.2s ease forwards;
+
+  &[data-delayed] {
+    animation-delay: 0.3s;
+  }
+}
+
+@keyframes showReportLoading {
+  to {
+    visibility: visible;
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .loadingOverlay {
+    animation-duration: 0s;
+  }
+}
+
 button.card {
   all: unset;
   cursor: pointer;
@@ -32,7 +70,8 @@ button.card {
 
   &[data-active="true"] {
     background: var(--metric-button-active-background, light-dark(transparent, var(--surface-active)));
-    border-color: var(--metric-button-border, var(--border-surface));
+    border-color: var(--metric-button-active-border, var(--metric-button-border, var(--border-surface)));
+    box-shadow: var(--metric-button-active-shadow, none);
   }
 
   &:hover:not([data-active="true"]) {

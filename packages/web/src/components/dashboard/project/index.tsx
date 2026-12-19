@@ -1,18 +1,19 @@
 import cardStyles from "./dimensions/dimensions.module.css";
 import styles from "./index.module.css";
 
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 
-import type { DateRange } from "@/api/ranges";
-import { LoadingSpinner } from "@/components/ui/loading";
+import { projectIdFromPath } from "@/api/projects";
+import { DateRange } from "@/api/ranges";
+import { basePath } from "@/config";
 import type { Dimension, DimensionFilter, DimensionTableRow, Metric, ProjectResponse } from "@/constants";
 import { dimensions, eventMetricName, metrics } from "@/constants";
-import { useDimension, useProject, useProjectGraph, useProjectStats } from "@/hooks/api";
+import { useCurrentVisitors, useDimension, useProject, useProjectGraph, useProjectStats } from "@/hooks/api";
 import { useMetric, useRange } from "@/hooks/persist";
 import { cls } from "@/utils";
+import { type Comparison, type ComparisonRange, getComparisonRange } from "./comparison";
 import { CustomEventsCard } from "./custom-events";
 import { DimensionDropdownCard, DimensionTabs, DimensionTabsCard, PageDimensionTabsCard } from "./dimensions";
-import { SelectEntity } from "./entity";
 import { SelectFilters } from "./filter";
 import { LineGraph } from "./graph";
 import { SelectMetrics } from "./metric";
@@ -27,7 +28,54 @@ export type ProjectQuery = {
 	range: DateRange;
 	filters: DimensionFilter[];
 	eventName: string;
+	comparisonRange?: ComparisonRange;
+	enabled: boolean;
 };
+
+/** Reserve the dashboard layout before the project loads. */
+export const ProjectLoading = ({ range = new DateRange("last30Days") }: { range?: DateRange }) => (
+	<div className={styles.project} role="status" aria-label="Loading project">
+		<div className={styles.projectReport} inert>
+			<div className={styles.projectHeader}>
+				<span className={styles.loadingTitle} />
+				<SelectRange range={range} onSelect={() => {}} disabled />
+			</div>
+			<SelectMetrics className={styles.projectStats} setMetric={() => {}} isLoading />
+			<div className={styles.loadingFilters}>
+				<SelectFilters value={[]} onChange={() => {}} />
+			</div>
+			<div className={styles.graphCard} />
+		</div>
+		<div className={styles.tables} aria-hidden="true">
+			{[0, 1].map((slot) => (
+				<article key={slot} className={cardStyles.card}>
+					<ReportTableLoading />
+				</article>
+			))}
+			<article className={cls(cardStyles.card, styles.geoCard)}>
+				<div className={styles.geoMap} />
+				<div className={styles.geoTable}>
+					<div>
+						<ReportTableLoading />
+					</div>
+				</div>
+			</article>
+			{[2, 3, 4, 5].map((slot) => (
+				<article key={slot} className={cardStyles.card}>
+					<ReportTableLoading />
+				</article>
+			))}
+		</div>
+	</div>
+);
+
+const ReportTableLoading = () => (
+	<>
+		<div className={cardStyles.dimensionHeader}>&nbsp;</div>
+		<div className={cardStyles.dimensionTable} />
+		<div className={cardStyles.cardFooter} />
+	</>
+);
 
 export const getDimensionFilter = (dimension: Dimension, value: string, propertyKey?: string): DimensionFilter => {
 	if (dimension === "property") return { dimension, key: propertyKey, filterType: "equal", value };
@@ -60,49 +108,20 @@ export const getDimensionFilter = (dimension: Dimension, value: string, property
 	};
 };
 
-const isEntityFilter = (f: DimensionFilter) => f.dimension === "entity_id" && f.filterType === "equal";
-
 export const Project = () => {
 	const [projectId] = useState(() =>
-		typeof window === "undefined" ? undefined : window.location.pathname.split("/").pop(),
+		typeof window === "undefined" ? undefined : projectIdFromPath(window.location.pathname.slice(basePath.length)),
 	);
 	const [filters, setFilters] = useState<DimensionFilter[]>([]);
 	const [eventName, setEventName] = useState("pageview");
 
 	const { metric, setMetric } = useMetric();
-	const { range, setRange, interval: graphInterval, setInterval: setGraphInterval } = useRange();
-	const previousGraphRange = useRef<{ before: DateRange; after: DateRange; interval: typeof graphInterval } | null>(
-		null,
-	);
-	const selectRange = useCallback(
-		(selected: DateRange) => {
-			previousGraphRange.current = null;
-			setRange(selected);
-		},
-		[setRange],
-	);
-	const selectGraphRange = useCallback(
-		(selected: DateRange) => {
-			const origin =
-				previousGraphRange.current?.after.serialize() === range.serialize() ? previousGraphRange.current : null;
-			previousGraphRange.current = {
-				before: origin?.before ?? range,
-				after: selected,
-				interval: origin?.interval ?? graphInterval,
-			};
-			setRange(selected);
-			setGraphInterval("auto");
-		},
-		[range, graphInterval, setRange, setGraphInterval],
-	);
-	const undoGraphRange = useCallback(() => {
-		if (previousGraphRange.current?.after.serialize() !== range.serialize()) return;
-		setRange(previousGraphRange.current.before);
-		setGraphInterval(previousGraphRange.current.interval);
-		previousGraphRange.current = null;
-	}, [range, setRange, setGraphInterval]);
+	const { range, setRange, interval, setInterval, selectGraphRange, undoGraphRange } = useRange();
+	const [comparison, setComparison] = useState<Comparison>({ mode: "off" });
+	const comparisonRange = getComparisonRange(range, comparison);
 
-	const { project, notFound } = useProject(projectId);
+	const { project, notFound, error } = useProject(projectId);
+	const [fadeTitle] = useState(() => project === undefined);
 	const visibleMetrics: Metric[] = useMemo(
 		() =>
 			metrics.filter(
@@ -124,32 +143,59 @@ export const Project = () => {
 		[filters, project?.hiddenDimensions, eventName],
 	);
 	const {
-		graph,
-		displayMetric,
-		displayRange,
-		displayInterval,
-		isUpdating: graphUpdating,
-		isLoading: graphLoading,
-	} = useProjectGraph({
-		projectId,
-		metric: reportMetric,
-		range,
-		filters: visibleFilters,
-		eventName,
-		enabled: Boolean(activeMetric),
-		interval: graphInterval,
-	});
-	const {
 		stats,
 		isLoading: statsLoading,
 		isUpdating: statsUpdating,
+		isError: statsError,
 	} = useProjectStats({
 		projectId,
 		range,
 		filters: visibleFilters,
 		eventName,
 		enabled: Boolean(activeMetric),
+		comparisonRange,
 	});
+	const [secondaryReportsStarted, setSecondaryReportsStarted] = useState(false);
+	const enableSecondaryReports = secondaryReportsStarted || !activeMetric || stats !== undefined || statsError;
+	useEffect(() => {
+		if (!project || secondaryReportsStarted) return;
+		if (enableSecondaryReports) {
+			setSecondaryReportsStarted(true);
+			return;
+		}
+		// Give the summary a head start without making slower summaries block other reports.
+		const timer = window.setTimeout(() => setSecondaryReportsStarted(true), 350);
+		return () => window.clearTimeout(timer);
+	}, [project, secondaryReportsStarted, enableSecondaryReports]);
+
+	const {
+		graph,
+		availableIntervals,
+		comparisonGraph,
+		displayComparisonRange,
+		displayMetric,
+		displayRange,
+		displayInterval,
+		isUpdating: graphUpdating,
+		isLoading: graphLoading,
+		isError: graphError,
+	} = useProjectGraph({
+		projectId,
+		metric: reportMetric,
+		range,
+		filters: visibleFilters,
+		eventName,
+		enabled: Boolean(activeMetric) && enableSecondaryReports,
+		interval,
+		comparisonRange,
+	});
+	const { data: live } = useCurrentVisitors(project?.id, { enabled: enableSecondaryReports });
+	const projectName = project?.displayName;
+	const currentVisitors = live?.count ?? 0;
+	useEffect(() => {
+		if (!projectName) return;
+		document.title = currentVisitors > 1 ? `${projectName} (${currentVisitors})` : projectName;
+	}, [projectName, currentVisitors]);
 
 	const query = useMemo<ProjectQuery>(
 		() => ({
@@ -159,8 +205,10 @@ export const Project = () => {
 			range,
 			filters: visibleFilters,
 			eventName,
+			comparisonRange,
+			enabled: enableSecondaryReports,
 		}),
-		[project, reportMetric, range, visibleFilters, eventName],
+		[project, reportMetric, range, visibleFilters, eventName, comparisonRange, enableSecondaryReports],
 	);
 
 	useEffect(() => {
@@ -183,22 +231,6 @@ export const Project = () => {
 		[filters],
 	);
 
-	const selectedEntityId = useMemo(() => filters.find(isEntityFilter)?.value ?? undefined, [filters]);
-
-	// The entity scope has its own dropdown, so keep it out of the chip row.
-	const chipFilters = useMemo(() => visibleFilters.filter((f) => !isEntityFilter(f)), [visibleFilters]);
-
-	const setSelectedEntity = useCallback((entityId?: string) => {
-		setFilters((prev) => {
-			const rest = prev.filter((f) => !isEntityFilter(f));
-			return entityId ? [...rest, { dimension: "entity_id", filterType: "equal", value: entityId }] : rest;
-		});
-	}, []);
-
-	const onChangeChipFilters = useCallback((next: DimensionFilter[]) => {
-		setFilters((prev) => next.concat(prev.filter(isEntityFilter)));
-	}, []);
-
 	const selectEvent = (name: string) => {
 		setEventName(name);
 		if (name !== "pageview") {
@@ -218,13 +250,9 @@ export const Project = () => {
 	if (notFound) {
 		return <div className={styles.notFound}>Project not found</div>;
 	}
+	if (!project && error) return <div className={styles.notFound}>Could not load project</div>;
 
-	if (!project)
-		return (
-			<div className={styles.loading} role="status" aria-label="Loading project">
-				<LoadingSpinner />
-			</div>
-		);
+	if (!project) return <ProjectLoading range={range} />;
 	const visibleDimensions = (items: Dimension[]) =>
 		items.filter(
 			(dimension) =>
@@ -248,13 +276,21 @@ export const Project = () => {
 		<div className={styles.project}>
 			<div className={styles.projectReport}>
 				<div className={styles.projectHeader}>
-					<ProjectHeader project={project} stats={stats} />
-					<div className={styles.headerControls}>
-						<SelectRange onSelect={selectRange} range={range} projectId={project.id} />
-						{project.entities.length > 1 && (
-							<SelectEntity entities={project.entities} value={selectedEntityId} onChange={setSelectedEntity} />
-						)}
-					</div>
+					<ProjectHeader
+						project={project}
+						fadeTitle={fadeTitle}
+						liveCount={live?.count}
+						filters={visibleFilters}
+						onSelectPage={(row) => onSelectDimRow(row, "url")}
+					/>
+					<SelectRange
+						onSelect={setRange}
+						range={range}
+						projectId={project.id}
+						loadAllTime={enableSecondaryReports}
+						comparison={comparison}
+						onCompare={setComparison}
+					/>
 				</div>
 				<SelectMetrics
 					className={styles.projectStats}
@@ -264,12 +300,13 @@ export const Project = () => {
 					setMetric={setMetric}
 					isLoading={statsLoading || statsUpdating}
 					eventName={eventName}
+					showAbsoluteChange={comparisonRange !== undefined}
 				/>
 				<SelectFilters
 					eventName={eventName}
 					onClearEvent={() => selectEvent("pageview")}
-					value={chipFilters}
-					onChange={onChangeChipFilters}
+					value={visibleFilters}
+					onChange={setFilters}
 					dimensions={[...dimensions, "property" as const].filter(
 						(dimension) =>
 							!project.hiddenDimensions.includes(dimension) &&
@@ -280,17 +317,20 @@ export const Project = () => {
 					{activeMetric ? (
 						<LineGraph
 							data={graph}
+							comparisonData={comparisonGraph}
+							comparisonRange={displayComparisonRange}
 							title={eventMetricName(displayMetric, eventName)}
 							metric={displayMetric}
 							range={displayRange}
 							interval={displayInterval}
-							selectedInterval={graphInterval}
-							onSelectInterval={setGraphInterval}
-							onSelectRange={graphLoading || graphUpdating ? undefined : selectGraphRange}
+							selectedInterval={interval}
+							onSelectInterval={setInterval}
+							onSelectRange={selectGraphRange}
 							onUndoRange={undoGraphRange}
-							availableIntervals={range.getGraphIntervals()}
-							isLoading={graphLoading}
+							availableIntervals={availableIntervals}
+							isLoading={graphLoading || (!enableSecondaryReports && !graph)}
 							isUpdating={graphUpdating}
+							hasError={graphError}
 						/>
 					) : (
 						<div className={styles.emptyReport}>No metrics are visible for this project.</div>

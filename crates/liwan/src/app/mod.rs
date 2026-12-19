@@ -43,10 +43,7 @@ pub struct Liwan {
     pub teams: LiwanTeams,
     pub settings: LiwanSettings,
     pub project_settings: LiwanProjectSettings,
-
-    #[cfg(feature = "geoip")]
     pub geoip: Arc<core::LiwanGeoIP>,
-
     pub config: Config,
 }
 
@@ -88,7 +85,6 @@ impl Liwan {
 
     fn from_pools(config: Config, conn_app: SqlitePool, conn_events: DuckDBPool) -> Result<Arc<Self>> {
         Ok(Self {
-            #[cfg(feature = "geoip")]
             geoip: core::LiwanGeoIP::try_new(config.clone())?.into(),
 
             events: LiwanEvents::try_new(conn_events.clone(), conn_app.clone(), config.visitor_group_rotation_hour)?,
@@ -127,7 +123,6 @@ impl Liwan {
                 }
             });
         }
-        #[cfg(feature = "geoip")]
         tokio::task::spawn(core::keep_updated(self.geoip.clone()));
     }
 
@@ -141,7 +136,7 @@ impl Liwan {
 #[cfg(any(debug_assertions, test))]
 impl Liwan {
     pub fn seed_database(&self, count_per_entity: usize) -> Result<()> {
-        use chrono::{Days, Utc};
+        use jiff::{SignedDuration, Timestamp};
         use models::{AccessPermission, AccessScope, ApiKeyExpiration, UserRole};
 
         let entities = vec![
@@ -181,8 +176,8 @@ impl Liwan {
             )?;
         }
 
-        let start = Utc::now().checked_sub_days(Days::new(365)).unwrap();
-        let end = Utc::now();
+        let start = Timestamp::now().checked_sub(SignedDuration::from_hours(8760)).unwrap();
+        let end = Timestamp::now();
         for (entity_id, display_name, fqdn, project_ids) in entities {
             self.entities.create(
                 &models::Entity { id: entity_id.to_string(), display_name: display_name.to_string() },
@@ -211,13 +206,15 @@ impl Liwan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::{r2d2_sqlite::SqliteConnectionManager, refinery_sqlite::RqlConnection};
+    use crate::utils::{r2d2_sqlite::SqliteConnectionManager, refinery_sqlite::RqlConnection, timestamp::SqlTimestamp};
+    use jiff::Timestamp;
 
     /// `V6` carries the fork's `users.oidc_issuer`/`oidc_subject` links over to
-    /// `external_identities`, and `V8`/`V9` apply upstream's api keys and teams on
-    /// top of a fork database without losing accounts or sessions.
+    /// `external_identities`, `V8`/`V9` apply upstream's api keys and teams on
+    /// top of a fork database without losing accounts or sessions, and `V10`
+    /// adds the account details and clears sessions.
     #[test]
-    fn migrations_carry_a_fork_database_to_v9() {
+    fn migrations_carry_a_fork_database_to_v10() {
         let pool = r2d2::Pool::new(SqliteConnectionManager::memory()).unwrap();
         let mut runner = embedded::app::migrations::runner();
         runner.set_migration_table_name("migrations");
@@ -239,7 +236,11 @@ mod tests {
             for (id, username) in [("s-bob", "bob"), ("s-alice", "alice")] {
                 conn.execute(
                     "insert into sessions (id, username, expires_at) values (?, ?, ?)",
-                    rusqlite::params![id, username, chrono::Utc::now() + chrono::Duration::hours(1)],
+                    rusqlite::params![
+                        id,
+                        username,
+                        SqlTimestamp(Timestamp::now() + jiff::SignedDuration::from_hours(1))
+                    ],
                 )
                 .unwrap();
             }
@@ -269,7 +270,12 @@ mod tests {
             for (id, username, sid) in [("s-carol", "carol", None), ("s-dave", "dave", Some("sid-dave"))] {
                 conn.execute(
                     "insert into sessions (id, username, expires_at, external_sid) values (?, ?, ?, ?)",
-                    rusqlite::params![id, username, chrono::Utc::now() + chrono::Duration::hours(1), sid],
+                    rusqlite::params![
+                        id,
+                        username,
+                        SqlTimestamp(Timestamp::now() + jiff::SignedDuration::from_hours(1)),
+                        sid
+                    ],
                 )
                 .unwrap();
             }
@@ -282,7 +288,7 @@ mod tests {
 
         let mut runner = embedded::app::migrations::runner();
         runner.set_migration_table_name("migrations");
-        runner.run(&mut RqlConnection(pool.get().unwrap())).unwrap();
+        runner.set_target(refinery::Target::Version(9)).run(&mut RqlConnection(pool.get().unwrap())).unwrap();
 
         let conn = pool.get().unwrap();
         let identities: Vec<(String, String, String)> = conn
@@ -330,5 +336,29 @@ mod tests {
         let visibility: String =
             conn.query_row("select visibility from projects where id = 'p1'", [], |row| row.get(0)).unwrap();
         assert_eq!(visibility, "unlisted");
+        drop(conn);
+
+        let mut runner = embedded::app::migrations::runner();
+        runner.set_migration_table_name("migrations");
+        runner.run(&mut RqlConnection(pool.get().unwrap())).unwrap();
+
+        let conn = pool.get().unwrap();
+        let sessions: u32 = conn.query_row("select count(*) from sessions", [], |row| row.get(0)).unwrap();
+        assert_eq!(sessions, 0);
+        let columns = |table: &str| -> Vec<String> {
+            conn.prepare("select name from pragma_table_info(?)")
+                .unwrap()
+                .query_map([table], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(
+            columns("users"),
+            vec!["username", "password_hash", "role", "display_name", "provider_display_name"]
+        );
+        for column in ["last_used_at", "country", "device", "city"] {
+            assert!(columns("sessions").iter().any(|name| name == column), "sessions.{column} missing");
+        }
     }
 }

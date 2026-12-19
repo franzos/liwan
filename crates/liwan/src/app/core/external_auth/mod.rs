@@ -46,6 +46,16 @@ pub(super) struct ExternalIdentity {
     groups_overage: bool,
 }
 
+impl ExternalIdentity {
+    /// The `name` claim when it is fit to show: trimmed, non-empty, at most
+    /// 100 characters, no control characters.
+    fn display_name(&self) -> Option<&str> {
+        self.name.as_deref().map(str::trim).filter(|name| {
+            !name.is_empty() && name.chars().take(101).count() <= 100 && !name.chars().any(char::is_control)
+        })
+    }
+}
+
 const FLOW_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const PROVIDER_CACHE_LIFETIME: Duration = Duration::from_secs(5 * 60);
 /// A browser that starts more login flows than this is not a browser.
@@ -283,10 +293,25 @@ impl LiwanExternalAuth {
         let provider_config =
             self.runtime.providers.get(&flow.provider_name).ok_or(ExternalAuthError::UnknownProvider)?;
         let identity = flow.provider.complete(code, flow.secret, &self.runtime.http).await?;
+        let username = self.resolve_account(&flow.provider_name, provider_config, &identity)?;
 
-        if let Err(rejection) = policy::evaluate_access(provider_config, &identity) {
+        // Scoped to the issuer, so two providers cannot hand out the same
+        // session id and end each other's sessions.
+        let sid = identity.sid.as_deref().map(|sid| scoped_sid(&identity.provider_key, sid));
+        Ok(ExternalAuthLogin { username, return_to: flow.return_to, sid })
+    }
+
+    /// Applies the provider's policy to a verified identity and returns the
+    /// local account it signs in as, creating or refreshing it on the way.
+    fn resolve_account(
+        &self,
+        provider_name: &str,
+        provider_config: &ProviderConfig,
+        identity: &ExternalIdentity,
+    ) -> Result<String, ExternalAuthError> {
+        if let Err(rejection) = policy::evaluate_access(provider_config, identity) {
             tracing::warn!(
-                provider = %flow.provider_name,
+                provider = %provider_name,
                 subject = %identity.subject,
                 %rejection,
                 "external authentication denied",
@@ -294,7 +319,7 @@ impl LiwanExternalAuth {
             if rejection.revokes_access()
                 && let Err(error) = self.revoke_access(&identity.provider_key, &identity.subject)
             {
-                tracing::error!(provider = %flow.provider_name, error = %format!("{error:#}"), "could not revoke access");
+                tracing::error!(provider = %provider_name, error = %format!("{error:#}"), "could not revoke access");
             }
             return Err(rejection.into());
         }
@@ -302,7 +327,7 @@ impl LiwanExternalAuth {
         let existing = self.find_user(&identity.provider_key, &identity.subject)?;
         policy::evaluate_registration(provider_config.registration, existing.is_some()).inspect_err(|rejection| {
             tracing::warn!(
-                provider = %flow.provider_name,
+                provider = %provider_name,
                 subject = %identity.subject,
                 %rejection,
                 "external authentication denied",
@@ -310,18 +335,19 @@ impl LiwanExternalAuth {
         })?;
 
         let username = match existing {
-            Some(username) => username,
-            None => self.create_user(&identity)?,
+            Some(username) => {
+                if let Some(name) = identity.display_name() {
+                    self.set_provider_display_name(&username, name)?;
+                }
+                username
+            }
+            None => self.create_user(identity)?,
         };
 
         if let Some(groups) = provider_config.groups.as_ref() {
             self.sync_access(&username, groups, identity.groups.as_deref().unwrap_or_default())?;
         }
-
-        // Scoped to the issuer, so two providers cannot hand out the same
-        // session id and end each other's sessions.
-        let sid = identity.sid.as_deref().map(|sid| scoped_sid(&identity.provider_key, sid));
-        Ok(ExternalAuthLogin { username, return_to: flow.return_to, sid })
+        Ok(username)
     }
 
     /// Cancels an in-progress login flow.
@@ -398,17 +424,24 @@ impl LiwanExternalAuth {
             .await
             .map_err(|error| webhook_error(format!("no usable signing key: {error:#}")))?;
 
-        let purged =
-            forseti::verify_account_purged(token, &key, &portal_url, &config.client_id, chrono::Utc::now().timestamp())
-                .map_err(ExternalAuthError::Webhook)?;
+        let purged = forseti::verify_account_purged(
+            token,
+            &key,
+            &portal_url,
+            &config.client_id,
+            jiff::Timestamp::now().as_second(),
+        )
+        .map_err(ExternalAuthError::Webhook)?;
 
         // A retry of a delivery we already applied is a 200, not a second delete.
-        if !self.runtime.seen_events.insert(&format!("purge:{name}:{}", purged.jti)) {
+        let event = format!("purge:{name}:{}", purged.jti);
+        if !self.runtime.seen_events.insert(&event) {
             tracing::debug!(provider = %name, jti = %purged.jti, "account deletion event already handled");
             return Ok(());
         }
 
-        self.purge_identity(built.provider.provider_key(), &purged.subject)?;
+        self.purge_identity(built.provider.provider_key(), &purged.subject)
+            .inspect_err(|_| self.runtime.seen_events.remove(&event))?;
         Ok(())
     }
 
@@ -444,7 +477,7 @@ impl LiwanExternalAuth {
             algorithm,
             built.provider.provider_key(),
             &config.client_id,
-            chrono::Utc::now().timestamp(),
+            jiff::Timestamp::now().as_second(),
         )
         .map_err(ExternalAuthError::Webhook)?;
 
@@ -456,22 +489,25 @@ impl LiwanExternalAuth {
         } else {
             request.jti.clone()
         };
-        if !self.runtime.seen_events.insert(&format!("logout:{name}:{event}")) {
+        let event = format!("logout:{name}:{event}");
+        if !self.runtime.seen_events.insert(&event) {
             tracing::debug!(provider = %name, "back-channel logout already handled");
             return Ok(());
         }
 
         let ended = match request.sid.as_deref() {
-            Some(sid) => self.sessions.delete_by_external_sid(&scoped_sid(built.provider.provider_key(), sid))?,
+            Some(sid) => self.sessions.delete_by_external_sid(&scoped_sid(built.provider.provider_key(), sid)),
             None => {
                 let subject = request.sub.as_deref().expect("verify requires sub or sid");
-                match self.find_user(built.provider.provider_key(), subject)? {
-                    Some(username) => self.sessions.revoke_user(&username)?,
+                match self.find_user(built.provider.provider_key(), subject) {
+                    Ok(Some(username)) => self.sessions.revoke_user_counted(&username),
                     // Nothing to do: we never had this person, or they are gone.
-                    None => 0,
+                    Ok(None) => Ok(0),
+                    Err(error) => Err(error),
                 }
             }
-        };
+        }
+        .inspect_err(|_| self.runtime.seen_events.remove(&event))?;
         if ended == 0 {
             // Either the person was already signed out here, or their session
             // predates the `sid` column, or the IdP sent a `sid` we never stored.
@@ -707,8 +743,8 @@ impl LiwanExternalAuth {
         };
 
         transaction.execute(
-            "insert into users (username, password_hash, role) values (?, null, ?)",
-            rusqlite::params![username, UserRole::User.to_string()],
+            "insert into users (username, password_hash, role, provider_display_name) values (?, null, ?, ?)",
+            rusqlite::params![username, UserRole::User.to_string(), identity.display_name()],
         )?;
         transaction.execute(
             "insert into external_identities (provider_key, subject, username) values (?, ?, ?)",
@@ -716,6 +752,14 @@ impl LiwanExternalAuth {
         )?;
         transaction.commit()?;
         Ok(username)
+    }
+
+    fn set_provider_display_name(&self, username: &str, name: &str) -> Result<()> {
+        self.pool.get()?.execute(
+            "update users set provider_display_name = ? where username = ? and provider_display_name is not ?",
+            (name, username, name),
+        )?;
+        Ok(())
     }
 
     /// Applies the group mapping to an SSO-only account: the role, and team
@@ -1010,7 +1054,7 @@ mod tests {
         let app = Liwan::new_memory(Config::default()).unwrap();
         let identity = identity("42", Some("person"));
         let username = app.external_auth.create_user(&identity).unwrap();
-        app.sessions.create("session", &username, chrono::Utc::now() + chrono::Duration::hours(1)).unwrap();
+        app.sessions.create("session", &username, in_an_hour(), None, None, None, None).unwrap();
 
         app.users.delete(&username).unwrap();
         assert_eq!(app.external_auth.find_user(&identity.provider_key, &identity.subject).unwrap(), None);
@@ -1048,8 +1092,8 @@ mod tests {
         }
     }
 
-    fn in_an_hour() -> chrono::DateTime<chrono::Utc> {
-        chrono::Utc::now() + chrono::Duration::hours(1)
+    fn in_an_hour() -> jiff::Timestamp {
+        jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)
     }
 
     #[test]
@@ -1144,7 +1188,7 @@ mod tests {
         create_teams(&app, &["blogTeam"]);
         app.teams.update("blogTeam", "Blog", &[], &AccessScope::Selected(strings(&["blog"])), None).unwrap();
         let username = app.external_auth.create_user(&identity("42", Some("person"))).unwrap();
-        app.sessions.create("session", &username, in_an_hour()).unwrap();
+        app.sessions.create("session", &username, in_an_hour(), None, None, None, None).unwrap();
 
         app.external_auth
             .sync_access(&username, &mapping(&[], &[("marketing", &["blogTeam"])]), &strings(&["marketing"]))
@@ -1190,7 +1234,7 @@ mod tests {
         let identity = identity("42", Some("person"));
         let username = app.external_auth.create_user(&identity).unwrap();
         app.users.update(&username, UserRole::Admin, &strings(&["blogTeam"])).unwrap();
-        app.sessions.create("session", &username, in_an_hour()).unwrap();
+        app.sessions.create("session", &username, in_an_hour(), None, None, None, None).unwrap();
 
         app.external_auth.revoke_access(&identity.provider_key, &identity.subject).unwrap();
         assert!(app.sessions.get("session").unwrap().is_none());
@@ -1205,7 +1249,7 @@ mod tests {
         app.users.create("franz", "correct-horse-battery", UserRole::Admin).unwrap();
         app.users.update("franz", UserRole::Admin, &strings(&["blogTeam"])).unwrap();
         app.external_auth.link("franz", "https://issuer.example", "sub-1", false).unwrap();
-        app.sessions.create("session", "franz", in_an_hour()).unwrap();
+        app.sessions.create("session", "franz", in_an_hour(), None, None, None, None).unwrap();
 
         app.external_auth.revoke_access("https://issuer.example", "sub-1").unwrap();
         assert!(app.sessions.get("session").unwrap().is_some());
@@ -1219,7 +1263,7 @@ mod tests {
         create_teams(&app, &["blogTeam"]);
         let username = app.external_auth.create_user(&identity("42", Some("person"))).unwrap();
         app.users.update(&username, UserRole::User, &strings(&["blogTeam"])).unwrap();
-        app.sessions.create("session", &username, in_an_hour()).unwrap();
+        app.sessions.create("session", &username, in_an_hour(), None, None, None, None).unwrap();
 
         app.external_auth.revoke_access("https://issuer.example", "nobody").unwrap();
         assert!(app.sessions.get("session").unwrap().is_some());
@@ -1268,7 +1312,7 @@ mod tests {
         let issuer = "https://issuer.example";
         app.users.create("franz", "correct-horse-battery", UserRole::Admin).unwrap();
         let duplicate = app.external_auth.create_user(&identity("sub-1", Some("franz-sso"))).unwrap();
-        app.sessions.create("duplicate-session", &duplicate, chrono::Utc::now() + chrono::Duration::hours(1)).unwrap();
+        app.sessions.create("duplicate-session", &duplicate, in_an_hour(), None, None, None, None).unwrap();
 
         assert_eq!(
             app.external_auth.link("franz", issuer, "sub-1", false).unwrap(),
@@ -1310,6 +1354,149 @@ mod tests {
         assert_eq!(app.external_auth.link("franz", issuer, "new-sub", false).unwrap(), LinkOutcome::Linked);
         assert_eq!(app.external_auth.find_user(issuer, "old-sub").unwrap(), None);
         assert_eq!(app.external_auth.find_user(issuer, "new-sub").unwrap().as_deref(), Some("franz"));
+    }
+
+    fn named(subject: &str, name: Option<&str>) -> ExternalIdentity {
+        ExternalIdentity { name: name.map(str::to_string), ..identity(subject, Some("person")) }
+    }
+
+    fn provider_config(registration: crate::config::Registration, groups: Option<GroupsConfig>) -> ProviderConfig {
+        ProviderConfig { registration, groups, ..Default::default() }
+    }
+
+    fn login(app: &Liwan, config: &ProviderConfig, identity: &ExternalIdentity) -> Result<String, ExternalAuthError> {
+        app.external_auth.resolve_account("test", config, identity)
+    }
+
+    fn provider_display_name(app: &Liwan, username: &str) -> Option<String> {
+        app.users
+            .pool
+            .get()
+            .unwrap()
+            .query_row("select provider_display_name from users where username = ?", [username], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn display_name_is_set_on_create() {
+        let app = Liwan::new_memory(Config::default()).unwrap();
+        let config = provider_config(crate::config::Registration::Open, None);
+
+        let username = login(&app, &config, &named("42", Some("  Ann Example "))).unwrap();
+        assert_eq!(app.users.account_details(&username).unwrap(), ("Ann Example".to_string(), false));
+    }
+
+    #[test]
+    fn display_name_is_updated_on_a_changed_name() {
+        let app = Liwan::new_memory(Config::default()).unwrap();
+        let config = provider_config(crate::config::Registration::Open, None);
+
+        let username = login(&app, &config, &named("42", Some("Ann Example"))).unwrap();
+        assert_eq!(login(&app, &config, &named("42", Some("Ann Married"))).unwrap(), username);
+        assert_eq!(app.users.account_details(&username).unwrap().0, "Ann Married");
+    }
+
+    #[test]
+    fn display_name_is_untouched_without_a_name() {
+        let app = Liwan::new_memory(Config::default()).unwrap();
+        let config = provider_config(crate::config::Registration::Open, None);
+
+        let username = login(&app, &config, &named("42", Some("Ann Example"))).unwrap();
+        login(&app, &config, &named("42", None)).unwrap();
+        login(&app, &config, &named("42", Some("   "))).unwrap();
+        login(&app, &config, &named("42", Some("Ann\u{7}"))).unwrap();
+        login(&app, &config, &named("42", Some(&"a".repeat(101)))).unwrap();
+        assert_eq!(provider_display_name(&app, &username).as_deref(), Some("Ann Example"));
+
+        let unnamed = login(&app, &config, &named("43", None)).unwrap();
+        assert_eq!(provider_display_name(&app, &unnamed), None);
+        assert_eq!(app.users.account_details(&unnamed).unwrap().0, unnamed);
+    }
+
+    #[test]
+    fn linked_password_account_keeps_its_password_and_own_display_name() {
+        let app = Liwan::new_memory(Config::default()).unwrap();
+        let config = provider_config(crate::config::Registration::Closed, Some(mapping(&["admins"], &[])));
+        app.users.create("franz", "correct-horse-battery", UserRole::Admin).unwrap();
+        app.users.set_display_name("franz", Some("Franz")).unwrap();
+        app.external_auth.link("franz", "https://issuer.example", "42", false).unwrap();
+
+        assert_eq!(login(&app, &config, &named("42", Some("Franz at the IdP"))).unwrap(), "franz");
+        assert_eq!(provider_display_name(&app, "franz").as_deref(), Some("Franz at the IdP"));
+        assert_eq!(app.users.account_details("franz").unwrap(), ("Franz".to_string(), true));
+        assert_eq!(app.users.get("franz").unwrap().role, UserRole::Admin);
+    }
+
+    #[test]
+    fn sso_only_self_delete_then_login_recreates_the_account_on_an_open_provider() {
+        let app = Liwan::new_memory(Config::default()).unwrap();
+        create_teams(&app, &["blogTeam"]);
+        let config =
+            provider_config(crate::config::Registration::Open, Some(mapping(&[], &[("marketing", &["blogTeam"])])));
+        let identity = ExternalIdentity { groups: Some(strings(&["marketing"])), ..named("42", Some("Ann")) };
+
+        let username = login(&app, &config, &identity).unwrap();
+        app.sessions.create("session", &username, in_an_hour(), None, None, None, None).unwrap();
+        assert_eq!(teams_of(&app, &username), strings(&["blogTeam"]));
+
+        assert!(app.users.delete(&username).unwrap());
+        assert_eq!(app.external_auth.find_user(&identity.provider_key, &identity.subject).unwrap(), None);
+        assert!(teams_of(&app, &username).is_empty());
+        assert!(app.sessions.get("session").unwrap().is_none());
+
+        assert_eq!(login(&app, &config, &identity).unwrap(), username);
+        assert_eq!(teams_of(&app, &username), strings(&["blogTeam"]));
+        assert_eq!(app.users.account_details(&username).unwrap(), ("Ann".to_string(), false));
+    }
+
+    #[test]
+    fn sso_only_self_delete_is_permanent_on_a_closed_provider() {
+        let app = Liwan::new_memory(Config::default()).unwrap();
+        let config = provider_config(crate::config::Registration::Closed, None);
+        let identity = named("42", Some("Ann"));
+        let username = app.external_auth.create_user(&identity).unwrap();
+        assert_eq!(login(&app, &config, &identity).unwrap(), username);
+
+        assert!(app.users.delete(&username).unwrap());
+        assert!(matches!(
+            login(&app, &config, &identity),
+            Err(ExternalAuthError::Rejected(Rejection::RegistrationClosed))
+        ));
+        assert!(app.users.get(&username).is_err());
+    }
+
+    #[test]
+    fn sso_only_last_admin_cannot_delete_itself() {
+        let app = Liwan::new_memory(Config::default()).unwrap();
+        let config = provider_config(crate::config::Registration::Open, Some(mapping(&["admins"], &[])));
+        let identity = ExternalIdentity { groups: Some(strings(&["admins"])), ..named("42", None) };
+        let username = login(&app, &config, &identity).unwrap();
+        assert_eq!(app.users.get(&username).unwrap().role, UserRole::Admin);
+
+        assert!(!app.users.delete(&username).unwrap());
+        assert!(app.users.get(&username).is_ok());
+        assert_eq!(app.external_auth.find_user(&identity.provider_key, &identity.subject).unwrap(), Some(username));
+    }
+
+    #[test]
+    fn list_active_shows_an_sso_session() {
+        let app = Liwan::new_memory(Config::default()).unwrap();
+        let config = provider_config(crate::config::Registration::Open, None);
+        let identity = named("42", None);
+        let username = login(&app, &config, &identity).unwrap();
+        let sid = scoped_sid(&identity.provider_key, "idp-session");
+        app.sessions.create("sso", &username, in_an_hour(), None, None, Some("Firefox on Linux"), Some(&sid)).unwrap();
+        app.sessions.create("other", &username, in_an_hour(), None, None, None, None).unwrap();
+
+        let sessions = app.sessions.list_active(&username, "sso").unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert!(sessions[0].current);
+        assert_eq!(sessions[0].token, "sso");
+        assert_eq!(sessions[0].device.as_deref(), Some("Firefox on Linux"));
+
+        assert_eq!(app.sessions.delete_by_external_sid(&sid).unwrap(), 1);
+        assert!(app.sessions.get("sso").unwrap().is_none());
+        assert!(app.sessions.get("other").unwrap().is_some());
     }
 
     #[tokio::test]
