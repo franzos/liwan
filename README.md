@@ -82,7 +82,7 @@ Register this redirect URI with every provider (derived from `base_url`):
 
 liwan logs that URI at startup, along with the per-provider back-channel logout and account-deletion URLs, so you don't have to reconstruct them from here.
 
-First-time users are created as regular users in no team, so they see only public and internal projects until an admin adds them to a team or a group mapping does. Accounts are matched on the provider's subject, so a later email or name change never breaks the link. SSO-only accounts have no password: the settings page hides the password form for them, and the API refuses to set one.
+First-time users are created as regular users in no team, so they see only public and internal projects until an admin adds them to a team or a group mapping does. Accounts are matched on the provider's subject, so a later email or name change never breaks the link. SSO-only accounts have no password: the settings page hides the password form for them, and the API refuses to set one. The provider's `name` claim becomes the display name and is refreshed at every login; a name set on the account page takes precedence.
 
 The four kinds differ only in what they derive for you:
 
@@ -109,7 +109,7 @@ registration    = "open"                       # open (default) | closed
 allowed_domains = ["example.com", "acme.org"]  # optional
 ```
 
-- **`registration`** - `closed` stops new accounts being created. People who already have one still sign in, so this is what you want once everyone intended is enrolled.
+- **`registration`** - `closed` stops new accounts being created. People who already have one still sign in, so this is what you want once everyone intended is enrolled. Anyone can delete their own account from the account page (except the last admin). With `open`, an SSO-only account that does so comes back at its next login, with role and teams re-applied by the group mapping. With `closed` the deletion is permanent: the next login is refused. To let that person back in, create a password account under the same name and attach their subject with `link-oidc`.
 - **`allowed_domains`** - the **verified** email's domain must be in the list. An unverified address never qualifies, so the `email` scope is required. Matching is exact and case-insensitive: `example.com` does **not** cover `sub.example.com`. Configure non-ASCII (IDN) domains in punycode. For `kind = "google"` this checks the Workspace domain (`hd`) instead, which is the claim Google actually vouches for.
 
 Rejections send the person back to the login page with a short explanation; the reason behind it stays in the server log.
@@ -131,7 +131,7 @@ The team id is the read-only "Team ID" field on each team's settings page (16 le
 
 Role and teams are rewritten on **every** sign-in. A group change at the provider takes effect the next time the person logs in, and team changes made in the UI to such an account don't survive it. Team ids that don't exist are skipped with a warning in the log; the login still goes through. `teams` is file-only; `default_team` also takes an environment override.
 
-When the groups or domain rules turn a login away, the account's sessions end, its team memberships go and its role drops to `user`, so someone removed from `allowed` loses access at their next attempt rather than when the session expires. Someone who simply never signs in again keeps their session until `session_duration` runs out (14 days by default); back-channel logout covers that case.
+When the groups or domain rules turn a login away, the account's sessions end, its team memberships go and its role drops to `user`, so someone removed from `allowed` loses access at their next attempt rather than when the session expires. These checks only run at a login. Someone removed at the provider who simply doesn't sign in again keeps their sessions, role and teams until `session_duration` runs out (14 days by default). Back-channel logout ends the sessions sooner, if the provider sends it; otherwise revoke them under Settings, Users, or shorten `session_duration`.
 
 If the provider marks the group list as incomplete (Entra's overage `_claim_names`, or `hasgroups`), the login is refused with its own error, `groups_incomplete`, instead of treating the person as a member of nothing. That only applies when `allowed`, `admin` or `teams` is set; a `default_team`-only mapping doesn't read the list. On Entra, emit group object ids, or use a group filter to keep the claim short.
 
@@ -147,7 +147,7 @@ Point your provider's `backchannel_logout_uri` at:
 <base_url>/api/dashboard/auth/external/<name>/backchannel-logout
 ```
 
-When someone signs out at the provider, liwan ends the session on that device. If the logout token names no device, every session that account has goes, password logins included. Role and group changes are **not** covered - no such event exists; they apply at the next login. liwan's own sign-out button is local and does not reach the provider.
+When someone signs out at the provider, liwan ends the session on that device. If the logout token names no device, every session that account has goes, password logins included. Role and group changes are **not** covered - no such event exists; they apply at the next login. liwan's own sign-out button is local and does not reach the provider, and so is revoking another device's session from the account page.
 
 #### Forseti
 
@@ -188,20 +188,17 @@ liwan link-oidc <username> <subject> --replace            # also delete the dupl
 
 The subject is the `sub` claim your provider issues for that person; it usually shows up as the identity ID in the provider's admin UI. `--replace` only removes accounts without a local password - a real account is never collateral.
 
-#### Upgrading from 1.7.0-fork
+#### Upgrading from 1.8.2-fork
 
-This release moves project access onto upstream's teams. Per-user project grants are gone, `groups.projects` is replaced by `groups.teams`, and a config that still has `projects` in a `groups` table refuses to start. In order:
+This release syncs onto upstream's v1.9.0. Three things to know before you upgrade:
 
-1. **Back up the data directory.** The `V9` migration drops every per-user project grant. Admins keep access through their role; everyone else, SSO accounts included, sees only public projects until step 4 is done and they sign in again.
-2. **Remove `groups.projects` from the config.** Leave `teams` and `default_team` out for now; `claim`, `allowed` and `admin` keep working.
-3. **Start the new binary.** Teams only exist from here on.
-4. **Create the teams** under Settings, Teams, and grant them projects. Copy each team's id from its settings page into `groups.teams` (and `default_team` if you want one), then restart. Membership is written at the next SSO login.
+1. **Everyone is signed out.** The `V10` migration deletes every session, so the new profile cookie can be issued. Make sure you can still sign in, by password or SSO, before upgrading.
+2. **`session_duration` no longer takes months or years.** It has to be a fixed span: use hours, days or weeks (`"14d"`, `"2 weeks"`). A config with `"1 month"` refuses to start.
+3. **The DuckDB storage upgrade is optional.** DuckDB 2.0 opens the existing event database as it is. `liwan upgrade-duckdb` rewrites it in the new storage format and keeps the original next to it with an `.old` suffix; run it with liwan stopped, after a backup of the data directory.
 
-Once a provider has a `groups` table, the team membership of its SSO-only accounts is replaced at every login. So during the upgrade, set up teams and the mapping before adding anyone to a team by hand; a membership added in the UI to such an account is gone at their next sign-in.
+The MSRV is 1.100, which only matters if you build from source.
 
-The MSRV (1.99), the workspace layout and the root-level `bun` build only matter if you build from source. The container image and release binaries are unaffected.
-
-Upgrading from 1.6.0-fork: follow the v1.7.0-fork.1 entry in the [CHANGELOG](CHANGELOG.md) first.
+Upgrading from 1.7.0-fork: follow the v1.8.2-fork.1 entry in the [CHANGELOG](CHANGELOG.md) first. From 1.6.0-fork: the v1.7.0-fork.1 entry before that.
 
 ### Importing from Matomo
 
@@ -286,6 +283,7 @@ The fork adds its own database migrations, numbered in the same sequence as upst
 | `V7__session_external_sid` | fork |
 | `V8__api_keys` | upstream `V6` |
 | `V9__teams` | upstream `V7` |
+| `V10__account_details` | upstream `V9` |
 
 Upstream's `V8__external_auth_teams` isn't carried: it extends the database-backed external auth settings, which the fork replaces with the config file.
 

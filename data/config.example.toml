@@ -9,7 +9,8 @@ listen = 9042  # The port to listen on (http)
 ## defaults to ./liwan-data on other platforms
 # data_dir="./liwan-data"
 
-## Dashboard session lifetime (default: 14 days).
+## Dashboard session lifetime, 1 hour to 365 days (default: 14 days).
+## Use hours, days or weeks; months and years are refused.
 # session_duration = "14d"
 
 ## Additional dashboard footer links. Include the base path in local URLs if configured.
@@ -96,9 +97,11 @@ listen = 9042  # The port to listen on (http)
 # Per-client rate limits (Optional)
 # Each client gets a token bucket: `burst` requests up front, one more every
 # `period`. Clients are keyed on the forwarded IP when the peer is listed in
-# trusted_proxies, and on the TCP peer otherwise.
+# trusted_proxies, and on the TCP peer otherwise; IPv6 clients share a bucket
+# per /64.
 [rate_limit]
-# Login and setup: 5 requests, then one every 2 seconds.
+# Login, setup and password change share one bucket; SSO start and callback
+# get one each. 5 requests, then one every 2 seconds.
 # auth_period_seconds=2
 # auth_burst=5
 

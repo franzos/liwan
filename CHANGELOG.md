@@ -20,7 +20,7 @@ This is a fork of explodingcamera/liwan. Fork releases are versioned `<upstream-
 
 ## [v1.8.2-fork.1] - 2026-10-30
 
-Synced the fork onto upstream's `v1.8.2` release. Project access now runs through upstream's teams, and SSO group mapping assigns teams instead of projects. Read "Upgrading from 1.7.0-fork" in the README before upgrading.
+Synced the fork onto upstream's `v1.8.2` release. Project access now runs through upstream's teams, and SSO group mapping assigns teams instead of projects. Read "Upgrading from 1.7.0-fork" below before upgrading.
 
 ### ⚠️ Breaking Changes
 
@@ -50,6 +50,17 @@ Unknown keys in a provider or `groups` table now refuse to start, as does an env
 - The fork's own events card and event selector are replaced by upstream's custom events and properties; the entity selector stays
 - Live visitor ids follow upstream's new hashing and don't continue across the upgrade; imported Matomo visitor ids are unchanged
 - Everything else in this release comes from upstream `v1.8.0` to `v1.8.2`, below
+
+### Upgrading from 1.7.0-fork
+
+This release moves project access onto upstream's teams. Per-user project grants are gone, `groups.projects` is replaced by `groups.teams`, and a config that still has `projects` in a `groups` table refuses to start. In order:
+
+1. **Back up the data directory.** The `V9` migration drops every per-user project grant. Admins keep access through their role; everyone else, SSO accounts included, sees only public projects until step 4 is done and they sign in again.
+2. **Remove `groups.projects` from the config.** Leave `teams` and `default_team` out for now; `claim`, `allowed` and `admin` keep working.
+3. **Start the new binary.** Teams only exist from here on.
+4. **Create the teams** under Settings, Teams, and grant them projects. Copy each team's id from its settings page into `groups.teams` (and `default_team` if you want one), then restart. Membership is written at the next SSO login.
+
+Once a provider has a `groups` table, the team membership of its SSO-only accounts is replaced at every login. So during the upgrade, set up teams and the mapping before adding anyone to a team by hand; a membership added in the UI to such an account is gone at their next sign-in.
 
 ## [v1.7.0-fork.1] - 2026-09-15
 

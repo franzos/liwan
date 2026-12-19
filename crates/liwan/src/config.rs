@@ -738,7 +738,7 @@ fn reject_legacy_groups(sources: &config::Config) -> Result<()> {
         };
         if groups.into_table().is_ok_and(|groups| groups.contains_key("projects")) {
             bail!(
-                "`oidc.providers.{name}.groups.projects` is no longer supported; map groups to teams with `oidc.providers.{name}.groups.teams` and optionally `groups.default_team`. Teams must exist first: create them in the teams UI and use their ids. See the \"Upgrading from 1.7.0-fork\" section of the README."
+                "`oidc.providers.{name}.groups.projects` is no longer supported; map groups to teams with `oidc.providers.{name}.groups.teams` and optionally `groups.default_team`. Teams must exist first: create them in the teams UI and use their ids. See \"Upgrading from 1.7.0-fork\" in the v1.8.2-fork.1 entry of the CHANGELOG."
             );
         }
     }
