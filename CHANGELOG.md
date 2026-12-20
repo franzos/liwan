@@ -18,6 +18,36 @@ Since this is not a library, this changelog focuses on the changes that are rele
 This is a fork of explodingcamera/liwan. Fork releases are versioned `<upstream-base>-fork.<N>` (e.g. `1.6.0-fork.1`); `N` resets to 1 on each upstream sync. Each `-fork.N` entry lists only the fork's own changes on top of that upstream base; everything else comes from the corresponding upstream release, documented further below.
 -->
 
+## [v1.9.0-fork.1] - 2026-12-20
+
+Synced the fork onto upstream's `v1.9.0` release. Read "Upgrading from 1.8.2-fork" in the README before upgrading.
+
+### ⚠️ Breaking Changes
+
+Everyone is signed out: the `V10` migration deletes every session.
+
+`session_duration` no longer accepts months or years; use hours, days or weeks.
+
+Unknown keys under `[rate_limit]` refuse to start.
+
+### Features
+
+- SSO display name taken from the provider's `name` claim
+- Account page shows the SSO provider and its manage link
+- SSO accounts can list and revoke their sessions and delete themselves
+
+### Security
+
+- Return paths that leave the origin are refused after SSO
+- No session for an account deleted during login
+- Failed Forseti deletions and back-channel logouts apply on retry
+
+### Other
+
+- After self-deletion on a `closed` provider, the next SSO login is refused
+- The DuckDB storage upgrade (`liwan upgrade-duckdb`) is optional
+- Everything else in this release comes from upstream `v1.9.0`, below
+
 ## [v1.8.2-fork.1] - 2026-10-30
 
 Synced the fork onto upstream's `v1.8.2` release. Project access now runs through upstream's teams, and SSO group mapping assigns teams instead of projects. Read "Upgrading from 1.7.0-fork" below before upgrading.
@@ -206,6 +236,32 @@ These come from upstream `main` past the `v1.5.0` tag and ship in this fork's bu
 - Documentation for collected data, collection settings, cookie banners, and projects/entities, plus general docs-site updates
 
 > The `liwan-tracker` npm package is intended for current Liwan server releases. Its network protocol may change between Liwan versions. When it does, update the npm tracker alongside Liwan. If you use the tracker script served by Liwan itself, it already uses the matching internal tracker version.
+
+## [v1.9.0] - 2026-12-01
+
+### Features
+
+- Added Display Name changes, session management and account deletion to the settings
+- Dashboard date range can now be compared with the previous period, last week, last year, or a custom start date. See the comparison in graphs, summary metrics, and breakdowns.
+- Added per-page live visitor counts breakdowns
+- Added pagination to Dashboard report cards
+- Improved the settings, dashboard layout and world map
+- Switched the web interface to Google Sans Flex
+- Switched to Font Awesome brand icons and added logos for Microsoft Edge and Windows
+- Updated to DuckDB 2.0.1. Upgrading the event database's storage format is optional. To upgrade it, stop Liwan and run `liwan upgrade-duckdb`.
+- Added DuckDB settings for periodic checkpoints (`checkpoint_interval`, off by default), automatic checkpoints based on write-ahead log size (`checkpoint_threshold`), and query spill storage (`temp_directory` and `max_temp_directory_size`).
+
+### Bug Fixes
+
+- Reduced loading flashes when opening settings and project dashboards.
+- Improved session and visit duration calculations, including when pageviews share a timestamp.
+- Fixed custom property presence filters for events with no properties.
+- Improved handling of daylight saving transitions in dashboard graphs and daily visitor grouping.
+- Kept GeoIP lookups available during MaxMind database updates and allowed failed updates to retry.
+
+### Breaking Changes
+
+- `session_duration` (`LIWAN_SESSION_DURATION`) no longer accepts months or years. Use a fixed duration such as `30d` instead.
 
 ## [v1.8.2] - 2026-10-29
 
